@@ -847,11 +847,22 @@ class AscendConfig:
             "MiniMax M3 does not support enable_fused_mc2=1 (dispatch_ffn_combine). "
             "Set additional_config.enable_fused_mc2 to 2 to enable MegaMoe, or 0 to disable fused MC2."
         )
-        if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
+        if (
+            self.enable_fused_mc2 == 1
+            and self.multistream_overlap_shared_expert
+            and vc.parallel_config.use_sequence_parallel_moe
+        ):
+            # SP mode: shared reduce_scatter runs on the side stream while the
+            # fused MoE op runs on the main stream (deadlock per #12237).
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
-                "enable_fused_mc2 and multistream_overlap_shared_expert "
-                "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
+                "enable_fused_mc2 and multistream_overlap_shared_expert cannot be enabled "
+                "at the same time under sequence_parallel. Setting multistream_overlap_shared_expert to False."
+            )
+        elif self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
+            logger.info(
+                "[A_PROBE] shared-expert side-stream overlap enabled under fused_mc2 "
+                "(non-SP mode; shared communication stays on the main stream)."
             )
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported() and not self._is_megamoe_supported_by_config(vc):
             self.enable_fused_mc2 = 0

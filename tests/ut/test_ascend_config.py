@@ -1684,6 +1684,44 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_fused_mc2_multistream_allowed_outside_sequence_parallel(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {
+            "enable_fused_mc2": 1,
+            "multistream_overlap_shared_expert": True,
+        }
+
+        with patch.object(
+            type(vc.parallel_config),
+            "use_sequence_parallel_moe",
+            new_callable=PropertyMock,
+            return_value=False,
+        ):
+            config = init_ascend_config(vc)
+
+        self.assertTrue(config.multistream_overlap_shared_expert)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_fused_mc2_multistream_disabled_under_sequence_parallel(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {
+            "enable_fused_mc2": 1,
+            "multistream_overlap_shared_expert": True,
+        }
+
+        with patch.object(
+            type(vc.parallel_config),
+            "use_sequence_parallel_moe",
+            new_callable=PropertyMock,
+            return_value=True,
+        ):
+            config = init_ascend_config(vc)
+
+        self.assertFalse(config.multistream_overlap_shared_expert)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_minimax_m3_rejects_fused_mc2_dispatch_ffn_combine(self, mock_fix):
         vc = VllmConfig()
         vc.model_config.architectures = ["MiniMaxM3SparseForCausalLM"]
