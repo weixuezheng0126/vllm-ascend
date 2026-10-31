@@ -63,6 +63,13 @@ constexpr int64_t SMALL_BS_THRESHOLD = 32;
 constexpr uint64_t MPMD_TILING_KEY = 0;
 constexpr uint64_t ORIGINAL_TILING_KEY = 1;
 constexpr uint64_t PREMIX_TILING_KEY = 2;
+constexpr uint64_t DECODE_PREMIX_PHYSICAL_AIC_CORES = 24;
+constexpr uint64_t AIV_PER_AIC = 2;
+constexpr uint64_t DECODE_PREMIX_AIC_CORES = 12;
+constexpr int64_t DECODE_PREMIX_HIDDEN_SIZE = 5120;
+constexpr int64_t DECODE_PREMIX_ROWS = 6;
+constexpr int64_t DECODE_PREMIX_VERIFY_ROWS = 12;
+constexpr int64_t DECODE_PREMIX_HC_MIX = SUPPORTED_HC_MULT * (SUPPORTED_HC_MULT + 2);
 }
 
 ge::graphStatus HcPreTiling::GetPlatformInfo()
@@ -609,6 +616,21 @@ ge::graphStatus HcPreTiling::CalcSinkhornTiling()
 }
 
 ge::graphStatus HcPreTiling::CalcOpTiling() {
+    const auto *inputDesc = context_->GetInputDesc(0);
+    // CANN groups the measured A3 device under ASCEND910B (including 910_93).
+    // Small decode premix batches benefit from fewer K shards and less cross-core
+    // reduction. Keep the mixed kernel's 1:2 AIC:AIV ratio and select before all
+    // split, workspace and blockDim calculations. Other shapes retain full cores.
+    if (socVersion_ == platform_ascendc::SocVersion::ASCEND910B &&
+        aicCoreNum_ == DECODE_PREMIX_PHYSICAL_AIC_CORES && aivCoreNum_ == AIV_PER_AIC * aicCoreNum_ &&
+        inputDesc != nullptr && inputDesc->GetDataType() == ge::DT_BF16 &&
+        (bs_ == DECODE_PREMIX_ROWS || bs_ == DECODE_PREMIX_VERIFY_ROWS) &&
+        d_ == DECODE_PREMIX_HIDDEN_SIZE && hcMult_ == SUPPORTED_HC_MULT &&
+        hcMix_ == DECODE_PREMIX_HC_MIX && iterTimes_ == DEFAULT_ITER_TIMES &&
+        tilingData_.get_hasPreMix() == 1 && tilingData_.get_hasPreOut() == 1) {
+        aicCoreNum_ = DECODE_PREMIX_AIC_CORES;
+        aivCoreNum_ = AIV_PER_AIC * aicCoreNum_;
+    }
     uint64_t kSize = hcMult_ * d_;
     tilingData_.set_k(kSize);
     // 计算bs_轴切核

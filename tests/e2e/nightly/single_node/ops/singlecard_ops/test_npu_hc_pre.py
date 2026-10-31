@@ -1,5 +1,6 @@
 import gc
 
+import pytest
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -183,9 +184,22 @@ def test_npu_hc_pre_v2_bf16_extended_hidden_size():
     torch.npu.reset_peak_memory_stats()
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2, HC_MULT, HIDDEN_SIZE),
+        (6, HC_MULT, 5120),
+        (12, HC_MULT, 5120),
+        (1, 6, HC_MULT, 5120),
+        # Adjacent batches use the full-core path.
+        (4, HC_MULT, 5120),
+        (5, HC_MULT, 5120),
+        (8, HC_MULT, 5120),
+        (16, HC_MULT, 5120),
+    ],
+)
 @torch.inference_mode()
-def test_npu_hc_pre_v3_uses_external_pre_mix():
-    shape = (2, HC_MULT, HIDDEN_SIZE)
+def test_npu_hc_pre_v3_uses_external_pre_mix(shape):
     x, hc_fn, hc_scale, hc_base = _make_hc_pre_inputs(shape)
     pre_mix = torch.rand(shape[:-1], dtype=torch.float32)
     expected_y, expected_post, expected_comb_frag, expected_pre = _hc_pre_cpu(x, hc_fn, hc_scale, hc_base, pre_mix)
@@ -200,10 +214,11 @@ def test_npu_hc_pre_v3_uses_external_pre_mix():
         norm_eps=NORM_EPS,
         hc_eps=HC_EPS,
     )
-    assert y.shape == (shape[0], shape[-1])
-    assert post.shape == (shape[0], HC_MULT)
-    assert comb_frag.shape == (shape[0], HC_MULT, HC_MULT)
-    assert pre.shape == (shape[0], HC_MULT)
+    batch_shape = shape[:-2]
+    assert y.shape == (*batch_shape, shape[-1])
+    assert post.shape == (*batch_shape, HC_MULT)
+    assert comb_frag.shape == (*batch_shape, HC_MULT, HC_MULT)
+    assert pre.shape == (*batch_shape, HC_MULT)
     assert y.dtype == torch.bfloat16
     assert post.dtype == torch.float32
     assert comb_frag.dtype == torch.float32
