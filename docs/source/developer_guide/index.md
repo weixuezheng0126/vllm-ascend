@@ -24,6 +24,7 @@ Explore the design documents covering patch architecture, CPU binding, model run
 
 ## Performance and Debug
 
+- **[DeepSeek V4.1 DSpark Auxiliary Alignment](deepseek_v41_dspark_aux_alignment.md)** — Capture-boundary fix, activation, and preliminary performance evidence
 - **[Performance Benchmark](performance_and_debug/performance_benchmark.md)** — Benchmarking guide
 - **[Optimization and Tuning](performance_and_debug/optimization_and_tuning.md)** — Performance optimization
 - **[Service Profiling Guide](performance_and_debug/service_profiling_guide.md)** — Service profiling
