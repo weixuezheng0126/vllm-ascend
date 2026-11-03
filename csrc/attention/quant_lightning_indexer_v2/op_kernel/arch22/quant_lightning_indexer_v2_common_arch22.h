@@ -127,7 +127,7 @@ struct ConstInfo {
     bool isAccumSeqS2 = false;        // 是否累加模式
 
     // candidate (two-level topk)
-    uint32_t candidateMode = 3U;        // 1=source 2=consumer 3=off
+    uint32_t candidateMode = 3U;        // 1=source 2=consumer 3=off 4=compact consumer
     uint32_t candidateTopkBlocks = 2048U;
     uint32_t candidateBlockSize = 8U;
 
