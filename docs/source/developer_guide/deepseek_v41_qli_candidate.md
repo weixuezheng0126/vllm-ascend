@@ -25,13 +25,14 @@ must be absent for ratio 1. On A2/A3, this repository compiles the model's
 TND/PA_BBND layout only; BSND and nonpaged calls are rejected by host validation.
 A5 retains its general QLI dtype, layout and quantization support.
 
-The three candidate modes share one native operator:
+The candidate modes share one native operator:
 
 | Mode | Meaning | Result |
 | --- | --- | --- |
 | 1 | Candidate source | Unfiltered position TopK and candidate block IDs |
 | 2 | Candidate consumer | Rerank using this layer's Q and weights within source blocks |
 | 3 | Candidate disabled | Ordinary position TopK |
+| 4 | Candidate consumer with compact scoring | Same candidate set and selection contract as mode 2 |
 
 Candidates are INT32 block IDs of shape `[tokens, 1, candidate_topk_blocks]`,
 with `-1` padding. They are neither index-K vectors nor position TopK. A block
@@ -86,7 +87,49 @@ The checkpoint-provided `encoding.encode_messages(..., thinking_mode="chat")`
 was used with `/v1/completions`; the checkpoint does not provide a standard
 chat template. Repeated output agreement validates these fixed functional
 cases, not a baseline-versus-candidate dataset accuracy comparison. Graph,
-64K/128K requests, multi-node execution, Engram and DSpark remain unvalidated.
+64K/128K requests, multi-node execution, Engram and DSpark were not covered
+by that original W8A8 validation. The mode4 validation below uses a different
+W4A8 deployment.
+
+## Mode4 small-batch split-K and graph padding
+
+Enable the existing consumer path with
+`VLLM_ASCEND_QLI_CANDIDATE_SKIP=1`. The split schedule is selected on the
+device; it does not add a Python branch on runtime K lengths.
+
+Small batches may distribute each query group over multiple K shards. Query
+groups are resolved back to their own request, so causal boundaries and output
+prefixes stay request-local. Batches with too many groups, short nonempty K,
+or insufficient cores retain the metadata schedule. Global client concurrency
+is distinct from this per-DP-rank operator batch size.
+
+Graph padding can produce query rows with K length zero. These requests do
+not consume split groups, and one AIV owner rewrites their output to `-1` on
+every replay. The all-empty TND path clears the total physical query rows;
+TND's row count must not be multiplied by the batch size again.
+
+Validation on A3 covers 32/64 heads, TopK 512, six query rows per request,
+ragged batches, zero-K slots in either position, all-empty input, short-K and
+B8 fallback, exact-score ties, and poisoned outputs across graph replay.
+The release operator device sources were built separately and checked against
+the same native-source reference, including K length 262204 and Hybrid cache
+strides. The NPU regression is
+`tests/e2e/nightly/single_node/ops/singlecard_ops/test_qli_splitk_padding.py`.
+This device validation uses the matching deployed host ABI, rather than a full
+clean installation of every release component.
+
+The measured live-stack baseline already included multi-request scheduling
+from `4d5c31c`. Against that baseline, at K=262204 the empty-slot consumer
+measured about 1.16 ms before the padding fix and 0.146 ms after it; B1 and
+two nonempty requests had only microsecond-scale changes. The release base
+`ea4c505` still had the batch-one schedule, so these measurements are not a
+clean release-base end-to-end comparison. These are isolated kernel measurements. Fixed-question herd tests
+use 256K input, 1024 output, C16, 90% prefix hits and 16 requests per round;
+they do not establish the same TPOT gain for the historical 64-request case.
+Speculative acceptance and multi-rank scheduling must be included when
+interpreting end-to-end results. No 10 ms TPOT guarantee is implied.
+
+This release change does not add the experimental packed-K reuse path (Q2).
 
 ## Compilation scope
 
@@ -98,7 +141,7 @@ FP8, MXFP8, HiFloat8, MXFP4 and INT8 (quant modes 1/3/4/5/2 respectively).
 The DeepSeek V4.1 INT8 call sites do not establish that other A5 paths are unused.
 Both architectures retain their original template argument encodings.
 
-Candidate modes 1/2/3, compression ratio, TopK and sequence lengths remain
+Candidate modes 1/2/3/4, compression ratio, TopK and sequence lengths remain
 runtime parameters. The A2/A3 candidate implementation and the A5 implementation
 remain in separate architecture branches. This pruning does not add A5 candidate
 support or change which operators the default A5 package builds: QLI V2 and

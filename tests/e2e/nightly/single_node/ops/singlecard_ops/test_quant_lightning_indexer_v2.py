@@ -258,16 +258,6 @@ def test_quant_lightning_indexer_v2_high_physical_page_scale_offset():
     torch.npu.reset_peak_memory_stats()
 
 
-    assert first_high_block == 29077
-    assert high_blocks[0] * scale_stride > int32_limit
-    torch.testing.assert_close(high_indices, low_indices, rtol=0, atol=0)
-
-    del key_dequant_scale, scale_backing, key, key_payload, scale_payload
-    gc.collect()
-    torch.npu.empty_cache()
-    torch.npu.reset_peak_memory_stats()
-
-
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("query_count", [1, 2, 5])
 @pytest.mark.parametrize("candidate_mode", [2, 4])
