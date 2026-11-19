@@ -116,6 +116,7 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     vllm_version_is,
 )
+from vllm_ascend.worker.v2.pp_transport import get_pp_topk_all_gather_overrides
 
 # vLLM #61183 moved the planning helpers on main; v0.32.0 keeps them
 # in kv_cache_utils, so importing the main-only module breaks worker startup.
@@ -886,6 +887,7 @@ class NPUWorker(WorkerBase):
             self._pp_send_work = []
 
         intermediate_tensors = None
+        topk_all_gather_overrides = get_pp_topk_all_gather_overrides(getattr(self.model_runner, "use_dcp", False))
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
             if self.use_v2_model_runner and enable_sp(self.vllm_config):
@@ -893,7 +895,7 @@ class NPUWorker(WorkerBase):
             else:
                 all_gather_group = get_tp_group()
             tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
+                all_gather_group=all_gather_group, all_gather_tensors=topk_all_gather_overrides
             )
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
@@ -921,6 +923,7 @@ class NPUWorker(WorkerBase):
         self._pp_send_work = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=all_gather_group,
+            all_gather_tensors=topk_all_gather_overrides,
         )
 
         # Align with upstream GPUWorker: Model Runner V2 has no
