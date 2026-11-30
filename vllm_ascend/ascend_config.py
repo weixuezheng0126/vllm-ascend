@@ -617,6 +617,9 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Opt in to four 950PR UB domains linked by same-lane PCIe exchange for
+    # GLM-5.3 single-node EP16 (see ep16_domain_transport.py).
+    enable_glm53_ep16_transport: bool = False
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -680,8 +683,16 @@ class AscendConfig:
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
             _MEGA_MOE_SUPPORTED = False
         elif self.enable_fused_mc2 == 2:
-            _MEGA_MOE_SUPPORTED = importlib.util.find_spec("cann_ops_transformer") is not None
-            self.enable_fused_mc2 = 1
+            if self.enable_glm53_ep16_transport:
+                # GLM-5.3 EP16 transport replaces MegaMoe with flat MC2 plus
+                # the four-domain token dispatcher; the full eligibility
+                # (GlmMoeDsa on 950PR, TP1xDP16 / TP4xDP4, linear EP) is validated
+                # in derive_and_validate.
+                _MEGA_MOE_SUPPORTED = False
+                self.enable_fused_mc2 = 0
+            else:
+                _MEGA_MOE_SUPPORTED = importlib.util.find_spec("cann_ops_transformer") is not None
+                self.enable_fused_mc2 = 1
         return self
 
     # ---- derivations + cross-config downgrades/mutex ----
@@ -720,6 +731,27 @@ class AscendConfig:
             and vc.model_config.is_moe
         ):
             raise ValueError("enable_force_eplb cannot be mixed with dynamic_eplb.")
+        if self.enable_glm53_ep16_transport and vc.model_config is not None:
+            parallel = vc.parallel_config
+            architecture = getattr(vc.model_config, "architecture", "")
+            if (
+                not is_950()
+                or architecture != "GlmMoeDsaForCausalLM"
+                or parallel.pipeline_parallel_size != 1
+                or (parallel.tensor_parallel_size, parallel.data_parallel_size)
+                not in ((1, 16), (4, 4))
+                or not parallel.enable_expert_parallel
+                or parallel.expert_placement_strategy != "linear"
+                or self.enable_fused_mc2
+                or self.get_mc2_comm_alg() == "hierarchy"
+                or self.moe_comm_method != "auto"
+                or vc.lora_config is not None
+            ):
+                raise ValueError(
+                    "GLM-5.3 grouped EP16 requires GlmMoeDsaForCausalLM on 950PR, "
+                    "TP1xDP16 or TP4xDP4 with PP1, linear EP, "
+                    "moe_comm_method='auto', flat MC2 and no LoRA."
+                )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
         # profiling_chunk vs min_chunk clamp
