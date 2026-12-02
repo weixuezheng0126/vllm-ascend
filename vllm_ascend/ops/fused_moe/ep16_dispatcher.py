@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Opt-in dispatcher for four 950PR UB domains (GLM-5.3 EP16).
+"""Opt-in dispatcher for 950PR UB-domain grouped EP (GLM-5.3, EP8/EP16/EP32).
+
+Works for any EP size that is a multiple of the four-rank UB domain: EP8
+(two domains), EP16 (four), EP32 (eight), etc.
 
 Dispatch rides the two-hop exchange in ep16_domain_transport.py: the lane
 exchange carries each token to its destination domain, the island relay
@@ -33,7 +36,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoETokenDispatchOutput,
 )
 from vllm_ascend.ops.fused_moe.ep16_domain_transport import (
-    EP_SIZE,
+    DOMAIN_SIZE,
     DomainGroups,
     DomainTransport,
 )
@@ -45,15 +48,19 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
 
 # Packet buffers are sized for decode batches; larger local batches fall back
 # to the plain MC2 dispatcher (prefill selects a different comm method anyway).
-MAX_EP16_LOCAL_ROWS = 96
-MAX_EP16_TOPK = 16
+MAX_DOMAIN_EP_LOCAL_ROWS = 96
+MAX_DOMAIN_EP_TOPK = 16
 
 _DOMAIN_GROUPS: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def get_domain_groups() -> DomainGroups:
-    if dist.get_world_size() != EP_SIZE or tuple(get_ep_group().ranks) != tuple(range(EP_SIZE)):
-        raise RuntimeError("Grouped EP16 requires one world group with ranks 0 through 15")
+    ep_size = dist.get_world_size()
+    if ep_size % DOMAIN_SIZE or tuple(get_ep_group().ranks) != tuple(range(ep_size)):
+        raise RuntimeError(
+            f"Grouped domain EP requires one world group with contiguous ranks 0 through {ep_size - 1} "
+            f"and an EP size that is a multiple of {DOMAIN_SIZE}"
+        )
     world = dist.group.WORLD
     groups = _DOMAIN_GROUPS.get(world)
     if groups is None:
@@ -63,14 +70,14 @@ def get_domain_groups() -> DomainGroups:
 
 
 @dataclass(frozen=True, slots=True)
-class EP16CombineMetadata(MoEMC2CombineMetadata):
+class DomainEPCombineMetadata(MoEMC2CombineMetadata):
     transport: DomainTransport = field(kw_only=True)
     perm_row: torch.Tensor = field(kw_only=True)
     perm_slot: torch.Tensor = field(kw_only=True)
     group_list: torch.Tensor = field(kw_only=True)
 
 
-class EP16TokenDispatcher(TokenDispatcherWithMC2):
+class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
     """Local expert routing after the lane exchange, hand-rolled combine."""
 
     def __init__(self):
@@ -84,14 +91,14 @@ class EP16TokenDispatcher(TokenDispatcherWithMC2):
         experts = options["moe_expert_num"]
         topk = item.topk_ids.shape[1]
         if (
-            experts % EP_SIZE != 0
+            experts % self.domain_groups.ep_size != 0
             or item.routing.global_redundant_expert_num
             or options["quant_mode"] != 4
             or self.global_bs != 0
             or x.dtype != torch.bfloat16
-            or not 0 < x.shape[0] <= MAX_EP16_LOCAL_ROWS
+            or not 0 < x.shape[0] <= MAX_DOMAIN_EP_LOCAL_ROWS
             or x.shape[1] % 128 != 0
-            or not 0 < topk <= MAX_EP16_TOPK
+            or not 0 < topk <= MAX_DOMAIN_EP_TOPK
         ):
             return super().token_dispatch(item)
 
@@ -122,7 +129,7 @@ class EP16TokenDispatcher(TokenDispatcherWithMC2):
             dynamic_scale=dynamic_scale,
             group_list=group_list,
             group_list_type=EXPERT_TOKEN_NUMS_TYPE_CUMSUM,
-            combine_metadata=EP16CombineMetadata(
+            combine_metadata=DomainEPCombineMetadata(
                 topk_ids=ids,
                 topk_weights=weights,
                 expert_map=item.routing.expert_map,
@@ -140,10 +147,10 @@ class EP16TokenDispatcher(TokenDispatcherWithMC2):
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        if not isinstance(combine_metadata, EP16CombineMetadata):
+        if not isinstance(combine_metadata, DomainEPCombineMetadata):
             return super().token_combine(hidden_states, combine_metadata, bias)
         if bias is not None:
-            raise ValueError("Grouped EP16 requires unbiased expert outputs")
+            raise ValueError("Grouped domain EP requires unbiased expert outputs")
         md = combine_metadata
         partial = md.transport.island_combine(hidden_states, md.perm_row, md.perm_slot, md.group_list)
         return md.transport.finish(partial)

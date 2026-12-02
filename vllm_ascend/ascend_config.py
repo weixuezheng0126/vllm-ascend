@@ -610,8 +610,9 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
-    # Opt in to four 950PR UB domains linked by same-lane PCIe exchange for
-    # GLM-5.3 single-node EP16 (see ep16_domain_transport.py).
+    # Opt in to 950PR UB domains linked by same-lane PCIe exchange for
+    # GLM-5.3 grouped domain EP (any EP size that is a multiple of 4; see
+    # ep16_domain_transport.py).
     enable_glm53_ep16_transport: bool = False
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
@@ -719,8 +720,7 @@ class AscendConfig:
                 not is_950()
                 or architecture != "GlmMoeDsaForCausalLM"
                 or parallel.pipeline_parallel_size != 1
-                or (parallel.tensor_parallel_size, parallel.data_parallel_size)
-                not in ((1, 16), (4, 4))
+                or (parallel.tensor_parallel_size * parallel.data_parallel_size) % 4
                 or not parallel.enable_expert_parallel
                 or parallel.expert_placement_strategy != "linear"
                 or self.enable_fused_mc2
@@ -729,8 +729,8 @@ class AscendConfig:
                 or vc.lora_config is not None
             ):
                 raise ValueError(
-                    "GLM-5.3 grouped EP16 requires GlmMoeDsaForCausalLM on 950PR, "
-                    "TP1xDP16 or TP4xDP4 with PP1, linear EP, "
+                    "GLM-5.3 grouped domain EP requires GlmMoeDsaForCausalLM on 950PR, "
+                    "a TP*DP EP size that is a multiple of 4 with PP1, linear EP, "
                     "moe_comm_method='auto', flat MC2 and no LoRA."
                 )
         if self.enable_dsa_cp and vc.parallel_config.prefill_context_parallel_size > 1:

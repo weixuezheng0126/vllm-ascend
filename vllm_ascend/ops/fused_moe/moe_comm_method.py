@@ -255,9 +255,9 @@ class MC2CommImpl(MoECommMethod):
 
     def _get_token_dispatcher(self):
         if get_ascend_config().enable_glm53_ep16_transport:
-            from vllm_ascend.ops.fused_moe.ep16_dispatcher import EP16TokenDispatcher
+            from vllm_ascend.ops.fused_moe.ep16_dispatcher import DomainEPTokenDispatcher
 
-            return EP16TokenDispatcher()
+            return DomainEPTokenDispatcher()
         return TokenDispatcherWithMC2()
 
     def _get_prepare_finalize(self):
