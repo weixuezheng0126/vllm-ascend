@@ -1,32 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ascend 950PR multi-domain EP dispatch with two-hop MX packet exchange.
+"""Ascend 950PR grouped-EP dispatch as a one-shot FP4 packet exchange.
 
-On a 950PR host the physical ranks form UB domains of four ranks each; an EP
-world of ``ep_size`` contiguous ranks (ep_size a multiple of DOMAIN_SIZE,
-e.g. EP8 over two domains, EP16 over four or EP32 over eight) splits into
-``DOM`` domains of four ranks. The MoE input is token-split across the EP
-group, so a token on
-rank (src_domain, src_lane) can route to experts owned by any rank. The
-exchange runs in two hops, both as fixed-capacity FP4 packets:
+The MoE input is token-split across the EP group, so a token on rank ``s``
+can route to experts owned by any rank. The exchange rides a single
+EP-world-wide communicator — for single-domain EP the framework EP group
+itself, otherwise one dedicated HCCL group over all EP ranks — and needs no
+other groups:
 
-1. Lane exchange (PCIe, same lane across domains): the source quantizes each
-   token once (``npu_dynamic_mx_quant``) and sends every destination domain
-   the FP4 rows plus E8M0 scales routed to it, so rank (d, l) holds the
-   lane-l tokens routed to domain d.
-2. Island relay (UB, inside a domain): rank (d, l) rebroadcasts its stage-1
-   block in canonical source-major order, so every island rank holds the
-   full DOM-by-4 joined block.
+1. Dispatch: the source quantizes each token once (``npu_dynamic_mx_quant``)
+   and packs fixed-capacity FP4 packets per destination rank — every rank
+   receives ``rows`` packets from every peer carrying the FP4 rows, E8M0
+   scales and routing slots routed to that rank's experts — and one
+   ``all_to_all_single`` lands each packet on its owner. Expert ownership
+   is static, so no relay hop is needed.
+2. Combine: each rank scatters its weighted GMM2 output onto canonical rows
+   laid out by source rank, ``row = src_rank * rows + r``, and one
+   ``reduce_scatter_tensor`` returns each rank exactly its own token rows
+   (the sum of every rank's contribution to them).
 
-Each rank keeps the slots owned by its own experts via a local device-side
-sort, runs the grouped matmuls on the received FP4 rows exactly like the
-flat MC2 dispatch contract (quant_mode=4), scatters the weighted GMM2 output
-onto the canonical rows, and merges with two reduce-scatters: the island one
-returns each rank its own lane block, and the lane one across domains
-returns each rank its own token rows.
-
-The canonical layout is lane-major, ``row = (lane*DOM + src_domain)*M + r``,
-so both reduce-scatter chunks are contiguous and no all-reduce is needed.
+Each rank keeps the received slots — all owned by its own experts — via a
+local device-side sort and runs the grouped matmuls on the received FP4 rows
+exactly like the flat MC2 dispatch contract (quant_mode=4).
 
 Every tensor shape is static and every data-dependent value stays on device,
 so decode runs under FULL_DECODE_ONLY cudagraph replay without host
@@ -36,11 +31,19 @@ synchronization.
 from dataclasses import dataclass
 
 import torch
+import time
 import torch.distributed as dist
+import torch_npu
+from datetime import timedelta
 from vllm.distributed import get_ep_group
+from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 
-# 950PR physical domain size: four ranks share one UB domain.
+WARMUP_TIMEOUT = timedelta(seconds=60)
+
+# 950PR physical domain size: four ranks share one UB domain. The EP world
+# must be a multiple of this (the deployment invariant); the exchange itself
+# treats the EP group as a flat rank list.
 DOMAIN_SIZE = 4
 
 
@@ -52,7 +55,6 @@ def pack_domains(
     Weights,
     Active,
     Send,
-    SelfPacket,
     JoinedQ,
     JoinedScale,
     JoinedID,
@@ -63,9 +65,8 @@ def pack_domains(
     K: tl.constexpr,
     STRIDE: tl.constexpr,
     E: tl.constexpr,
-    DOM: tl.constexpr,
-    DOMAIN: tl.constexpr,
-    LANE: tl.constexpr,
+    EP: tl.constexpr,
+    RANK: tl.constexpr,
     BW: tl.constexpr,
     BS: tl.constexpr,
     BK: tl.constexpr,
@@ -86,24 +87,16 @@ def pack_domains(
     has_route = tl.sum(owned.to(tl.int32), 0) > 0
     q = tl.load(Q + row * W + col, (col < W) & has_route, other=0)
     scale = tl.load(Scale + row * S + sc, (sc < S) & has_route, other=0)
-    if dest == DOMAIN:
-        # Own rows land directly in the canonical block (the island relay
-        # has no self leg) and also travel as a packet for the peers.
-        index = (LANE * DOM + DOMAIN) * M + row
+    if dest == RANK:
+        # Own slots land directly in the canonical block at this rank's
+        # source chunk; every other destination travels as a packet.
+        index = RANK * M + row
         tl.store(JoinedQ + index * W + col, q, col < W)
         tl.store(JoinedScale + index * S + sc, scale, sc < S)
         tl.store(JoinedID + index * K + slot, local_ids, slot < K)
         tl.store(JoinedWeight + index * K + slot, weights.to(tl.float32, bitcast=True), slot < K)
-        packet = SelfPacket + row * STRIDE
-        tl.store(packet + col, q, col < W)
-        tl.store(packet + W + sc, scale, sc < S)
-        tl.store(packet + W + S + slot, local_ids, slot < K)
-        tl.store(packet + W + S + K + slot, weights.to(tl.int32, bitcast=True), slot < K)
-        if STRIDE != W + S + 2 * K:
-            pad = tl.arange(0, TAIL)
-            tl.store(packet + W + S + 2 * K + pad, 0, pad < STRIDE - W - S - 2 * K)
     else:
-        peer = dest - (dest > DOMAIN).to(tl.int32)
+        peer = dest - (dest > RANK).to(tl.int32)
         packet = Send + (peer * M + row) * STRIDE
         tl.store(packet + col, q, col < W)
         tl.store(packet + W + sc, scale, sc < S)
@@ -136,12 +129,9 @@ def unpack_domains(
 ):
     """De-interleave packet rows into the canonical joined block.
 
-    Segment ``peer`` holds ``SEG`` packet rows from rank
-    ``peer + (peer >= LOCAL)``; packet row ``i`` of a segment lands at
-    ``source * SRC_STRIDE + BASE + i``. The stage-1 call uses SEG=M (peer
-    rows are the peer's own tokens, source dimension is the peer domain) and
-    the relay call uses SEG=dom*M (segment rows are already source-major, the
-    source dimension is the peer lane).
+    Segment ``peer`` holds ``SEG`` packet rows from the EP rank
+    ``peer + (peer >= LOCAL)``; packet row ``i`` of a segment lands at the
+    source's canonical chunk, ``source * SRC_STRIDE + BASE + i``.
     """
     row = tl.program_id(0)
     peer = tl.program_id(1)
@@ -162,33 +152,30 @@ def unpack_domains(
 
 
 @triton.jit
-def count_owned_slots(IDS, WEI, COUNTS, LOCAL, K: tl.constexpr, E: tl.constexpr, E_ALL: tl.constexpr, BK: tl.constexpr):
-    """Per-expert counts of the joined slots whose owner is this rank."""
+def count_owned_slots(IDS, WEI, COUNTS, K: tl.constexpr, E: tl.constexpr, BK: tl.constexpr):
+    """Per-expert counts of the received slots: every joined row arrives
+    routed to this rank's experts, so ownership needs no owner test."""
     row = tl.program_id(0)
     slot = tl.arange(0, BK)
     inb = slot < K
     ids = tl.load(IDS + row * K + slot, inb, other=-1)
     weights = tl.load(WEI + row * K + slot, inb, other=0.0)
     # Zero routing weight marks an absent slot (see pack_domains).
-    owned = inb & (weights != 0.0) & (ids >= 0) & (ids < E_ALL) & ((ids // E) == LOCAL)
-    expert = ids % E
-    tl.atomic_add(COUNTS + expert, 1, mask=owned)
+    owned = inb & (weights != 0.0) & (ids >= 0) & (ids < E)
+    tl.atomic_add(COUNTS + ids, 1, mask=owned)
 
 
 @triton.jit
-def fill_owned_slots(
-    IDS, WEI, PREFIX, CURSOR, PROW, PSLOT, LOCAL, K: tl.constexpr, E: tl.constexpr, E_ALL: tl.constexpr, BK: tl.constexpr
-):
-    """Place owned slots per expert: slot i of expert e lands at prefix[e]+rank."""
+def fill_owned_slots(IDS, WEI, PREFIX, CURSOR, PROW, PSLOT, K: tl.constexpr, E: tl.constexpr, BK: tl.constexpr):
+    """Place received slots per expert: slot i of expert e lands at prefix[e]+i."""
     row = tl.program_id(0)
     slot = tl.arange(0, BK)
     inb = slot < K
     ids = tl.load(IDS + row * K + slot, inb, other=-1)
     weights = tl.load(WEI + row * K + slot, inb, other=0.0)
-    owned = inb & (weights != 0.0) & (ids >= 0) & (ids < E_ALL) & ((ids // E) == LOCAL)
-    expert = ids % E
-    offset = tl.atomic_add(CURSOR + expert, 1, mask=owned)
-    dest = tl.load(PREFIX + expert, mask=owned, other=0) + offset
+    owned = inb & (weights != 0.0) & (ids >= 0) & (ids < E)
+    offset = tl.atomic_add(CURSOR + ids, 1, mask=owned)
+    dest = tl.load(PREFIX + ids, mask=owned, other=0) + offset
     tl.store(PROW + dest, row.to(tl.int64), mask=owned)
     tl.store(PSLOT + dest, slot, mask=owned)
 
@@ -212,21 +199,65 @@ def scatter_partial(
             tl.atomic_add(P + row * W + index, value.to(tl.float32) * weight, mask=mask)
 
 
+def _create_and_warm_group(ranks, warm, label):
+    """Create a subgroup and force its HCCL comm init, with lockstep retry.
+
+    HCCL comm init on this stack fails probabilistically (EI0015: the
+    bootstrap socket exchange between the group's members races, the more
+    groups already initialized the worse it gets, and one failure poisons
+    the inits that follow). Probing with a tiny all-reduce right after
+    creation surfaces the failure here, where it is safe to retry.
+
+    The probe runs async with a short timeout so a failed init cannot hold a
+    healthy member past the vote. The failure flag is agreed with a
+    default-group all-reduce — proven reliable on this stack, unlike hccl
+    barrier — so all ranks destroy and rebuild the group in lockstep and
+    stay eligible for the retry. This is only sound for groups whose init
+    fails symmetrically (all members see the same failure): 2-rank groups
+    fail asymmetrically and poison the worker, which is why the exchange
+    uses one EP-world-wide group instead of per-pair groups.
+    """
+    for attempt in range(5):
+        logger.info("HCCL %s: attempt %d group created", label, attempt + 1)
+        group = dist.new_group(ranks, backend="hccl")
+        logger.info("HCCL %s: attempt %d probing", label, attempt + 1)
+        failed = 0
+        if dist.get_rank() in ranks:
+            try:
+                work = dist.all_reduce(warm, group=group, async_op=True)
+                work.wait(timeout=WARMUP_TIMEOUT)
+                torch_npu.npu.synchronize()
+            except RuntimeError as exc:
+                failed = 1
+                logger.warning("HCCL warm-up of %s failed on attempt %d: %s", label, attempt + 1, str(exc)[:120])
+        logger.info("HCCL %s: attempt %d probe done failed=%d", label, attempt + 1, failed)
+        vote = torch.tensor([failed], dtype=torch.int32, device=torch.device("npu"))
+        dist.all_reduce(vote)
+        logger.info("HCCL %s: attempt %d vote=%d", label, attempt + 1, int(vote.item()))
+        if int(vote.item()) == 0:
+            if attempt:
+                logger.info("HCCL group %s initialized after %d attempts", label, attempt + 1)
+            return group
+        dist.destroy_process_group(group)
+        # The HCCL communicator table frees entries asynchronously at the
+        # driver level; rebuilding the same ranks too quickly deadlocks on
+        # a stale comm id, so give the cleanup a moment.
+        time.sleep(3)
+        logger.info("HCCL %s: attempt %d destroyed, rebuilding", label, attempt + 1)
+    raise RuntimeError(f"HCCL group {label} failed to initialize after 5 attempts")
+
+
 @dataclass(frozen=True)
 class DomainGroups:
-    domain: int
-    lane: int
     ep_size: int
-    dom: int
-    team: str
-    link: dist.ProcessGroup
-    island: dist.ProcessGroup
+    rank: int
+    group: dist.ProcessGroup
 
     @classmethod
     def create(cls):
         # The EP group (DP*PCP*TP ranks) is a contiguous block of physical
-        # ranks, so its four-rank chunks coincide with the UB domains even
-        # when the global world holds several EP groups (PP stages).
+        # ranks, so its members coincide with whole UB domains even when the
+        # global world holds several EP groups (PP stages).
         ep = get_ep_group()
         ep_ranks = list(ep.ranks)
         ep_size = len(ep_ranks)
@@ -235,31 +266,21 @@ class DomainGroups:
                 f"Domain EP requires an EP world that is a multiple of {DOMAIN_SIZE} "
                 f"contiguous physical ranks on one host, got {ep_size}"
             )
-        dom = ep_size // DOMAIN_SIZE
-        domain, lane = divmod(ep_ranks.index(dist.get_rank()), DOMAIN_SIZE)
+        rank = ep_ranks.index(dist.get_rank())
         if ep_size == DOMAIN_SIZE:
-            # Single-domain EP: the EP group itself is the island group.
-            island = ep.device_group
-        else:
-            # Every rank creates all groups in the same order, even when
-            # outside the group.
-            island = None
-            for index in range(dom):
-                start = index * DOMAIN_SIZE
-                group = dist.new_group(ep_ranks[start : start + DOMAIN_SIZE], backend="hccl")
-                if index == domain:
-                    island = group
-        link = None
-        if dom > 1:
-            # Same-lane ranks across domains; unused when the whole EP group
-            # fits one UB domain.
-            link = dist.new_group(ep_ranks[lane::DOMAIN_SIZE], backend="hccl")
-        team = island._get_backend(torch.device("npu")).get_hccl_comm_name(lane)
-        return cls(domain, lane, ep_size, dom, team, link, island)
+            # Single-domain EP: the framework EP group is the exchange group.
+            return cls(ep_size, rank, ep.device_group)
+        # One dedicated group over all EP ranks carries both the dispatch
+        # all-to-all and the combine reduce-scatter. An EP-world-wide comm
+        # init fails symmetrically on this stack, so the lockstep retry in
+        # _create_and_warm_group can destroy and rebuild it on failure.
+        warm = torch.zeros(1, dtype=torch.float32, device=torch.device("npu"))
+        group = _create_and_warm_group(ep_ranks, warm, "ep-a2a")
+        return cls(ep_size, rank, group)
 
 
 class DomainTransport:
-    """Two-hop exchange of fixed-capacity FP4 token packets.
+    """One-shot exchange of fixed-capacity FP4 token packets.
 
     Packets hold ``width`` FP4 elements per token (``width/4`` int32 words)
     plus ``width/128`` E8M0 scale bytes (``width/128/4`` words) and the
@@ -268,14 +289,14 @@ class DomainTransport:
     """
 
     def __init__(self, groups, rows, width, topk, experts, device):
-        ep_size, dom = groups.ep_size, groups.dom
+        ep_size = groups.ep_size
         if not (experts % ep_size == 0 and rows > 0 and width % 128 == 0 and 0 < topk <= 16):
-            raise ValueError("Expected positive rows, domain-aligned experts, MX-aligned width and top-k <= 16")
+            raise ValueError("Expected positive rows, EP-divisible experts, MX-aligned width and top-k <= 16")
         self.groups = groups
         self.rows = rows
         self.width = width
         self.topk = topk
-        self.experts = experts // dom
+        self.ep_size = ep_size
         self.rank_experts = experts // ep_size
         # FP4 packs two elements per byte (width/2 bytes = width/8 int32
         # words per token row); scales cover ``width/32`` E8M0 bytes per
@@ -285,32 +306,28 @@ class DomainTransport:
         self.scale_words = width // 128
         packet_words = self.q_words + self.scale_words + 2 * topk
         self.stride = triton.cdiv(packet_words, 8) * 8
-        self.joined_rows = DOMAIN_SIZE * dom * rows
-        self.block_rows = dom * rows
-        self.splits = [0 if domain == groups.domain else rows for domain in range(dom)]
-        self.relay_splits = [0 if lane == groups.lane else self.block_rows for lane in range(DOMAIN_SIZE)]
-        self.send = torch.empty(((dom - 1) * rows, self.stride), device=device, dtype=torch.int32)
+        self.joined_rows = ep_size * rows
+        # Zero-size self segments: the flat send/recv buffers hold only the
+        # ep_size - 1 peer packet blocks.
+        self.splits = [0 if r == groups.rank else rows for r in range(ep_size)]
+        self.send = torch.empty(((ep_size - 1) * rows, self.stride), device=device, dtype=torch.int32)
         self.recv = torch.empty_like(self.send)
-        self.self_packet = torch.empty((rows, self.stride), device=device, dtype=torch.int32)
-        self.cpk = torch.empty((self.block_rows, self.stride), device=device, dtype=torch.int32)
-        self.relay_send = torch.empty(((DOMAIN_SIZE - 1) * self.block_rows, self.stride), device=device, dtype=torch.int32)
-        self.relay_recv = torch.empty_like(self.relay_send)
         self.joined_q = torch.empty((self.joined_rows, width // 2), device=device, dtype=torch.uint8)
         self.joined_scale = torch.empty((self.joined_rows, self.scale_words), device=device, dtype=torch.int32)
         self.ids = torch.empty((self.joined_rows, topk), device=device, dtype=torch.int32)
         self.weights = torch.empty_like(self.ids, dtype=torch.float32)
         self.all_active = torch.ones((rows,), device=device, dtype=torch.bool)
-        # Local expert routing: after the relay every island rank holds all
-        # joined rows, so the owned subset is a device-side sort with fixed
-        # shapes and no further traffic.
+        # Local expert routing: after the exchange every received slot is
+        # owned by this rank's experts, so the permuted row space is a
+        # device-side sort with fixed shapes and no further traffic.
         self.perm_rows = self.joined_rows * topk
         self.perm_row = torch.zeros((self.perm_rows,), device=device, dtype=torch.int64)
         self.perm_slot = torch.zeros((self.perm_rows,), device=device, dtype=torch.int32)
         self.counts = torch.zeros((self.rank_experts,), device=device, dtype=torch.int32)
         self.cursor = torch.zeros_like(self.counts)
-        # Kernel constexprs derived from the domain layout. Joined ids are
-        # domain-local expert ids bounded by the per-domain expert count.
-        self.owned_args = (self.topk, self.rank_experts, self.experts, self.topk)
+        # Kernel constexprs: joined ids are rank-local expert ids bounded by
+        # the per-rank expert count.
+        self.owned_args = (self.topk, self.rank_experts, self.topk)
 
     def prepare(self, hidden_fp4, scale, ids, weights, active=None):
         if active is None:
@@ -322,69 +339,45 @@ class DomainTransport:
         blocks = tuple(triton.next_power_of_2(max(1, size)) for size in (q_words, scale_words, topk))
         tail = triton.next_power_of_2(max(1, self.stride - q_words - scale_words - 2 * topk))
         joined = (self.joined_q.view(torch.int32), self.joined_scale, self.ids, self.weights)
-        # Stage 1: lane exchange. Packets carry FP4 rows plus E8M0 scales;
-        # the peer's own tokens arrive as packets.
-        dom = self.groups.dom
-        pack_domains[(self.rows, dom)](
+        ep_size = self.ep_size
+        # Pack per-destination packets: FP4 rows plus E8M0 scales, own slots
+        # straight into the canonical block.
+        pack_domains[(self.rows, ep_size)](
             hidden_fp4.contiguous().view(torch.int32),
             scale.contiguous().view(torch.int32),
             ids.int().contiguous(),
             weights.float().contiguous(),
             active,
             self.send,
-            self.self_packet,
             *joined,
             *common,
-            self.experts,
-            dom,
-            self.groups.domain,
-            self.groups.lane,
+            self.rank_experts,
+            ep_size,
+            self.groups.rank,
             *blocks,
             tail,
         )
-        if dom > 1:
-            dist.all_to_all_single(self.recv, self.send, self.splits, self.splits, group=self.groups.link)
-            unpack_domains[(self.rows, dom - 1)](
-                self.recv,
-                *joined,
-                *common,
-                self.groups.domain,
-                self.rows,
-                self.rows,
-                self.groups.lane * self.block_rows,
-                *blocks,
-            )
-        # Stage 2: island relay. Rebuild the stage-1 block in canonical
-        # source-major packet order, then rebroadcast it on the island so
-        # every island rank holds all four lane blocks.
-        d = self.groups.domain
-        self.cpk[d * self.rows : (d + 1) * self.rows] = self.self_packet
-        for j in range(dom - 1):
-            jd = j + 1 if j >= d else j
-            self.cpk[jd * self.rows : (jd + 1) * self.rows] = self.recv[j * self.rows : (j + 1) * self.rows]
-        self.relay_send.view(DOMAIN_SIZE - 1, self.block_rows, self.stride).copy_(self.cpk.unsqueeze(0))
-        dist.all_to_all_single(
-            self.relay_recv, self.relay_send, self.relay_splits, self.relay_splits, group=self.groups.island
-        )
-        unpack_domains[(self.block_rows, DOMAIN_SIZE - 1)](
-            self.relay_recv,
+        # One all-to-all lands every packet on its owner rank.
+        dist.all_to_all_single(self.recv, self.send, self.splits, self.splits, group=self.groups.group)
+        unpack_domains[(self.rows, ep_size - 1)](
+            self.recv,
             *joined,
-            *(self.block_rows, q_words, scale_words, topk, self.stride),
-            self.groups.lane,
-            self.block_rows,
-            self.block_rows,
+            *common,
+            self.groups.rank,
+            self.rows,
+            self.rows,
             0,
             *blocks,
         )
         return self.joined_q, self.joined_scale, self.ids, self.weights
 
     def route_local(self, ids, weights):
-        """Sort the slots owned by this rank per expert, all on device.
+        """Sort the received slots per expert, all on device.
 
-        After the relay the four island ranks hold identical canonical row
-        blocks, so no island traffic is needed: each rank keeps its own
-        expert subset. Returns (perm_row, perm_slot, group_list) with the
-        group list as the cumsum layout the grouped matmuls consume.
+        Every joined row arrives routed to this rank's experts, so this is a
+        plain device-side sort with fixed shapes. Returns (perm_row,
+        perm_slot, group_list) with the group list as the cumsum layout the
+        grouped matmuls consume.
         """
         self.counts.zero_()
         self.cursor.zero_()
@@ -392,7 +385,6 @@ class DomainTransport:
             ids,
             weights,
             self.counts,
-            self.groups.lane,
             *self.owned_args,
         )
         cumsum = torch.cumsum(self.counts, dim=0)
@@ -404,7 +396,6 @@ class DomainTransport:
             self.cursor,
             self.perm_row,
             self.perm_slot,
-            self.groups.lane,
             *self.owned_args,
         )
         # Grouped-matmul ops take the group list in int64.
@@ -416,13 +407,13 @@ class DomainTransport:
         # and never scattered back (guarded by the valid count).
         return joined_q.index_select(0, perm_row)
 
-    def island_combine(self, y, perm_row, perm_slot, group_list):
-        """Weight, scatter and reduce-scatter the GMM2 output onto lanes.
+    def combine(self, y, perm_row, perm_slot, group_list):
+        """Weight, scatter and reduce-scatter the GMM2 output to owners.
 
-        Each rank's partial covers only its owned slots. The canonical
-        layout is lane-major, so the island reduce-scatter returns each rank
-        exactly its own lane block (the sum over the four island ranks'
-        contributions) instead of the full all-reduced block.
+        Each rank's partial covers only its owned slots, scattered onto the
+        canonical source-rank-major rows. The single reduce-scatter over the
+        EP group sums every rank's contribution to a token and returns each
+        rank exactly its own source chunk.
         """
         partial = torch.zeros((self.joined_rows, self.width), device=y.device, dtype=torch.float32)
         scatter_partial[(y.shape[0],)](
@@ -438,17 +429,6 @@ class DomainTransport:
             1024,
         )
         summed = partial.to(torch.bfloat16)
-        lane_block = torch.empty((self.block_rows, self.width), device=y.device, dtype=torch.bfloat16)
-        dist.reduce_scatter_tensor(lane_block, summed, group=self.groups.island)
-        return lane_block
-
-    def finish(self, lane_block):
-        if self.groups.dom == 1:
-            # Single-domain EP: the island reduce-scatter already returned
-            # this rank's own token rows; nothing crosses domains.
-            return lane_block
-        # The lane reduce-scatter chunks are the lane blocks of the canonical
-        # layout: this rank receives exactly its own token rows.
-        output = torch.empty((self.rows, self.width), device=lane_block.device, dtype=torch.bfloat16)
-        dist.reduce_scatter_tensor(output, lane_block, group=self.groups.link)
+        output = torch.empty((self.rows, self.width), device=y.device, dtype=torch.bfloat16)
+        dist.reduce_scatter_tensor(output, summed, group=self.groups.group)
         return output
