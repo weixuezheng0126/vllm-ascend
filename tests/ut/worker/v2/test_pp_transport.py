@@ -11,6 +11,13 @@ from vllm_ascend.worker.v2 import pp_transport
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 
 
+def test_rank_local_topk_skips_pipeline_all_gather():
+    assert pp_transport.get_pp_topk_all_gather_overrides(rank_local=True) == {
+        "pp_transport_topk_indices_0": False,
+    }
+    assert pp_transport.get_pp_topk_all_gather_overrides(rank_local=False) is None
+
+
 @pytest.mark.parametrize(
     "indexer_type,use_index_cache,pattern,expected",
     [
