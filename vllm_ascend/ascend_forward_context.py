@@ -422,6 +422,13 @@ def select_moe_comm_method(
     mc2_tokens_capacity = get_mc2_tokens_capacity()
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
+    # Honor an explicit additional_config.moe_comm_method on every hardware
+    # policy. The A5 CAPACITY_AND_WORLD_SIZE selector always returns MC2 for
+    # decode-sized batches, so an 8-rank EP group (e.g. a single-node PD test
+    # with Decode on half the node) cannot opt out of MC2 even though neither
+    # the MC2 dispatch op nor MegaMoe has usable multicast links there.
+    ascend_config = get_ascend_config()
+    explicit_method = getattr(ascend_config, "moe_comm_method", "auto")
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
@@ -430,6 +437,23 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
+    elif explicit_method == "allgather":
+        moe_comm_type = MoECommType.ALLGATHER
+    elif explicit_method == "alltoall":
+        moe_comm_type = MoECommType.ALLTOALL
+    elif ascend_config.enable_glm53_ep8_transport:
+        from vllm_ascend.ops.fused_moe.ep16_domain_transport import MAX_LOCAL_ROWS
+
+        # 这里用两张 DP 副本的共同上限选路；两侧必须进入同一组集合通信。
+        max_rows = MAX_LOCAL_ROWS * vllm_config.parallel_config.tensor_parallel_size
+        if (
+            num_tokens is not None
+            and num_tokens > max_rows
+            or (is_draft_model and draft_moe_quant_type != QuantType.W4A4MXFP)
+        ):
+            moe_comm_type = MoECommType.ALLGATHER
+        else:
+            moe_comm_type = MoECommType.MC2
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

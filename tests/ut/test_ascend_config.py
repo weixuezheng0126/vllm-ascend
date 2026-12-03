@@ -86,6 +86,24 @@ def test_config_modules_do_not_load_vllm_config():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+def test_glm53_transport_defaults_preserve_automatic_selection():
+    config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    assert config.moe_comm_method == "auto"
+    assert not config.enable_glm53_ep8_transport
+    assert not config.enable_glm53_ep16_transport
+
+
+def test_glm53_domain_transport_disables_legacy_megamoe_opt_in():
+    for flag in ("enable_glm53_ep8_transport", "enable_glm53_ep16_transport"):
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            enable_fused_mc2=2,
+            **{flag: True},
+        )
+        assert config.enable_fused_mc2 == 0
+        assert not is_mega_moe_supported()
+
+
 class TestRlConfig(TestBase):
     def test_defaults_and_explicit_values(self):
         defaults = RlConfig()

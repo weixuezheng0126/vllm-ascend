@@ -254,6 +254,11 @@ class MC2CommImpl(MoECommMethod):
         return self.prepare_finalize.pad_and_split_input_ids(input_ids)  # type: ignore[attr-defined]
 
     def _get_token_dispatcher(self):
+        ascend_config = get_ascend_config()
+        if ascend_config.enable_glm53_ep16_transport or ascend_config.enable_glm53_ep8_transport:
+            from vllm_ascend.ops.fused_moe.ep16_dispatcher import EP16TokenDispatcher
+
+            return EP16TokenDispatcher()
         return TokenDispatcherWithMC2()
 
     def _get_prepare_finalize(self):

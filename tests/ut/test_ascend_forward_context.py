@@ -20,7 +20,12 @@ def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=0),
+        lambda: SimpleNamespace(
+            enable_prefill_mc2=False,
+            enable_fused_mc2=0,
+            moe_comm_method="auto",
+            enable_glm53_ep8_transport=False,
+        ),
     )
 
 
@@ -82,6 +87,63 @@ def _make_vllm_config(
     )
 
 
+@pytest.mark.parametrize(
+    ("method", "ep_world_size", "expected"),
+    [
+        ("auto", 8, MoECommType.MC2),
+        ("allgather", 8, MoECommType.ALLGATHER),
+        ("alltoall", 8, MoECommType.ALLTOALL),
+        ("alltoall", 1, MoECommType.ALLGATHER),
+    ],
+)
+def test_select_moe_comm_method_a5_explicit_override(monkeypatch, method, ep_world_size, expected):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, ep_world_size=ep_world_size)
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(moe_comm_method=method, enable_fused_mc2=0, enable_glm53_ep8_transport=False),
+    )
+
+    assert afc.select_moe_comm_method(16, _make_vllm_config()) == expected
+
+
+def test_explicit_allgather_preserves_lora_alltoall(monkeypatch):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5)
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(moe_comm_method="allgather", enable_fused_mc2=0, enable_glm53_ep8_transport=False),
+    )
+    config = _make_vllm_config()
+    config.lora_config = object()
+
+    assert afc.select_moe_comm_method(16, config) == MoECommType.ALLTOALL
+
+
+@pytest.mark.parametrize(
+    ("over_capacity", "is_draft", "quant_type", "expected"),
+    [
+        (False, False, QuantType.NONE, MoECommType.MC2),
+        (True, False, QuantType.NONE, MoECommType.ALLGATHER),
+        (False, True, QuantType.NONE, MoECommType.ALLGATHER),
+        (False, True, QuantType.W4A4MXFP, MoECommType.MC2),
+    ],
+)
+def test_select_glm53_ep8_moe_comm_method(monkeypatch, over_capacity, is_draft, quant_type, expected):
+    from vllm_ascend.ops.fused_moe.ep16_domain_transport import MAX_LOCAL_ROWS
+
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5)
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(moe_comm_method="auto", enable_fused_mc2=0, enable_glm53_ep8_transport=True),
+    )
+    config = _make_vllm_config(tensor_parallel_size=4)
+    max_tokens = MAX_LOCAL_ROWS * config.parallel_config.tensor_parallel_size
+
+    assert afc.select_moe_comm_method(max_tokens + over_capacity, config, is_draft, quant_type) == expected
+
+
 def _patch_select_moe_comm_method_deps(
     monkeypatch,
     *,
@@ -98,7 +160,11 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(
+            enable_fused_mc2=enable_fused_mc2,
+            moe_comm_method="auto",
+            enable_glm53_ep8_transport=False,
+        ),
     )
 
 
