@@ -55,11 +55,21 @@ _DOMAIN_GROUPS: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def get_domain_groups() -> DomainGroups:
-    ep_size = dist.get_world_size()
-    if ep_size % DOMAIN_SIZE or tuple(get_ep_group().ranks) != tuple(range(ep_size)):
+    ep_group = get_ep_group()
+    ranks = list(ep_group.ranks)
+    ep_size = len(ranks)
+    # The EP group is DP chunks of PCP*TP ranks; every DOMAIN_SIZE-sized
+    # slice (one UB domain) must itself be physically contiguous. Chunks may
+    # be apart when DP > 1.
+    contiguous = all(
+        ranks[start + offset + 1] - ranks[start + offset] == 1
+        for start in range(0, ep_size, DOMAIN_SIZE)
+        for offset in range(DOMAIN_SIZE - 1)
+    )
+    if ep_size % DOMAIN_SIZE or not contiguous:
         raise RuntimeError(
-            f"Grouped domain EP requires one world group with contiguous ranks 0 through {ep_size - 1} "
-            f"and an EP size that is a multiple of {DOMAIN_SIZE}"
+            f"Grouped domain EP requires an EP group of {ep_size} ranks made of {DOMAIN_SIZE}-contiguous "
+            f"slices, got ranks {ranks}"
         )
     world = dist.group.WORLD
     groups = _DOMAIN_GROUPS.get(world)

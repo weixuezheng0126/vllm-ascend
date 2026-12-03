@@ -37,6 +37,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+from vllm.distributed import get_ep_group
 from vllm.triton_utils import tl, triton
 
 # 950PR physical domain size: four ranks share one UB domain.
@@ -223,24 +224,36 @@ class DomainGroups:
 
     @classmethod
     def create(cls):
-        ep_size = dist.get_world_size()
+        # The EP group (DP*PCP*TP ranks) is a contiguous block of physical
+        # ranks, so its four-rank chunks coincide with the UB domains even
+        # when the global world holds several EP groups (PP stages).
+        ep = get_ep_group()
+        ep_ranks = list(ep.ranks)
+        ep_size = len(ep_ranks)
         if ep_size % DOMAIN_SIZE:
             raise ValueError(
                 f"Domain EP requires an EP world that is a multiple of {DOMAIN_SIZE} "
                 f"contiguous physical ranks on one host, got {ep_size}"
             )
         dom = ep_size // DOMAIN_SIZE
-        domain, lane = divmod(dist.get_rank(), DOMAIN_SIZE)
-        # Every rank creates all groups in the same order, even when outside the group.
-        for index in range(dom):
-            start = index * DOMAIN_SIZE
-            group = dist.new_group(list(range(start, start + DOMAIN_SIZE)), backend="hccl")
-            if index == domain:
-                island = group
-        for index in range(DOMAIN_SIZE):
-            group = dist.new_group(list(range(index, ep_size, DOMAIN_SIZE)), backend="hccl")
-            if index == lane:
-                link = group
+        domain, lane = divmod(ep_ranks.index(dist.get_rank()), DOMAIN_SIZE)
+        if ep_size == DOMAIN_SIZE:
+            # Single-domain EP: the EP group itself is the island group.
+            island = ep.device_group
+        else:
+            # Every rank creates all groups in the same order, even when
+            # outside the group.
+            island = None
+            for index in range(dom):
+                start = index * DOMAIN_SIZE
+                group = dist.new_group(ep_ranks[start : start + DOMAIN_SIZE], backend="hccl")
+                if index == domain:
+                    island = group
+        link = None
+        if dom > 1:
+            # Same-lane ranks across domains; unused when the whole EP group
+            # fits one UB domain.
+            link = dist.new_group(ep_ranks[lane::DOMAIN_SIZE], backend="hccl")
         team = island._get_backend(torch.device("npu")).get_hccl_comm_name(lane)
         return cls(domain, lane, ep_size, dom, team, link, island)
 
@@ -329,17 +342,18 @@ class DomainTransport:
             *blocks,
             tail,
         )
-        dist.all_to_all_single(self.recv, self.send, self.splits, self.splits, group=self.groups.link)
-        unpack_domains[(self.rows, dom - 1)](
-            self.recv,
-            *joined,
-            *common,
-            self.groups.domain,
-            self.rows,
-            self.rows,
-            self.groups.lane * self.block_rows,
-            *blocks,
-        )
+        if dom > 1:
+            dist.all_to_all_single(self.recv, self.send, self.splits, self.splits, group=self.groups.link)
+            unpack_domains[(self.rows, dom - 1)](
+                self.recv,
+                *joined,
+                *common,
+                self.groups.domain,
+                self.rows,
+                self.rows,
+                self.groups.lane * self.block_rows,
+                *blocks,
+            )
         # Stage 2: island relay. Rebuild the stage-1 block in canonical
         # source-major packet order, then rebroadcast it on the island so
         # every island rank holds all four lane blocks.
@@ -429,6 +443,10 @@ class DomainTransport:
         return lane_block
 
     def finish(self, lane_block):
+        if self.groups.dom == 1:
+            # Single-domain EP: the island reduce-scatter already returned
+            # this rank's own token rows; nothing crosses domains.
+            return lane_block
         # The lane reduce-scatter chunks are the lane blocks of the canonical
         # layout: this rank receives exactly its own token rows.
         output = torch.empty((self.rows, self.width), device=lane_block.device, dtype=torch.bfloat16)
