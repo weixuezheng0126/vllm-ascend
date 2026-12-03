@@ -20,10 +20,26 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, m
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM, align_draft_weights
 
 
+def _draft_layer_types(config, num_layers: int) -> list[str]:
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types is None:
+        return ["full_attention"] * num_layers
+    if len(layer_types) != num_layers or any(
+        layer_type not in ("full_attention", "sliding_attention") for layer_type in layer_types
+    ):
+        raise ValueError("GLM MLA DSpark requires one supported attention type per draft layer.")
+    return list(layer_types)
+
+
 class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
     """Reuse the patched dense MLA attention, not the Qwen GQA backbone."""
 
-    def __init__(self, *, vllm_config: VllmConfig, config, prefix: str) -> None:
+    def __init__(self, *, vllm_config: VllmConfig, config, prefix: str, layer_index: int = 0) -> None:
+        sliding = _draft_layer_types(config, config.num_hidden_layers)[layer_index] == "sliding_attention"
+        window = getattr(config, "sliding_window", None) if sliding else None
+        if sliding and (type(window) is not int or window <= 0):
+            raise ValueError("GLM MLA DSpark sliding attention requires a positive sliding_window.")
+        causal = sliding and not getattr(config, "sliding_window_non_causal", False)
         super().__init__(
             vllm_config=vllm_config,
             config=config,
@@ -38,9 +54,11 @@ class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
             cache_config=vllm_config.cache_config,
             quant_config=None,
             prefix=prefix,
-            non_causal_multi_token_decode=True,
+            non_causal_multi_token_decode=not causal,
+            sliding_window=window,
         )
         self.attn = self.mla_attn.mla_attn
+        self.attn.is_draft_layer = True
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         return super().forward(positions, hidden_states, llama_4_scaling=None)
@@ -49,10 +67,10 @@ class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
 class Glm5DSparkDecoderLayer(DFlashQwen3DecoderLayer):
     """Keep the upstream residual/normalization flow with dense MLA components."""
 
-    def __init__(self, *, vllm_config: VllmConfig, config, prefix: str) -> None:
+    def __init__(self, *, vllm_config: VllmConfig, config, prefix: str, layer_index: int) -> None:
         nn.Module.__init__(self)
         self.self_attn = Glm5DSparkMLAAttention(
-            vllm_config=vllm_config, config=config, prefix=maybe_prefix(prefix, "self_attn")
+            vllm_config=vllm_config, config=config, prefix=maybe_prefix(prefix, "self_attn"), layer_index=layer_index
         )
         self.mlp = DeepseekV2MLP(
             hidden_size=config.hidden_size,
@@ -99,7 +117,10 @@ class Glm5DSparkModel(nn.Module):
         self.context_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(
             Glm5DSparkDecoderLayer(
-                vllm_config=vllm_config, config=config, prefix=maybe_prefix(prefix, f"layers.{start_layer_id + index}")
+                vllm_config=vllm_config,
+                config=config,
+                prefix=maybe_prefix(prefix, f"layers.{start_layer_id + index}"),
+                layer_index=index,
             )
             for index in range(config.num_hidden_layers)
         )
@@ -148,9 +169,9 @@ class Glm5DSparkModel(nn.Module):
         # Use the draft's own RoPE cache, not the target's global cache: the
         # target and this checkpoint need not have identical RoPE parameters.
         rotary = self.layers[0].self_attn.rotary_emb
-        cos, sin = rotary.cos_sin_cache.chunk(2, dim=-1)
-        cos = cos.repeat(1, 2)[context_positions].unsqueeze(1).unsqueeze(2)
-        sin = sin.repeat(1, 2)[context_positions].unsqueeze(1).unsqueeze(2)
+        cos, sin = rotary.cos_sin_cache[context_positions].chunk(2, dim=-1)
+        cos = cos.repeat(1, 2).unsqueeze(1).unsqueeze(2)
+        sin = sin.repeat(1, 2).unsqueeze(1).unsqueeze(2)
         for index, layer in enumerate(self.layers):
             slots = (
                 context_slot_mapping[index] if isinstance(context_slot_mapping, (list, tuple)) else context_slot_mapping
@@ -194,6 +215,10 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
             raise ValueError("GLM MLA DSpark requires a draft model config.")
         self.config = self.draft_model_config.hf_config
         draft_config = copy(vllm_config)
+        # V2 passes the target model_config into the constructor for layer
+        # numbering. Mark this local copy as draft for the MLA backend.
+        draft_config.model_config = copy(vllm_config.model_config)
+        draft_config.model_config.runner_type = self.draft_model_config.runner_type
         draft_config.quant_config = None
         draft_vocab_size = getattr(self.config, "draft_vocab_size", None) or self.config.vocab_size
         self.target_vocab_size = vllm_config.model_config.get_vocab_size()
@@ -218,11 +243,14 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(hidden_states)
 
+    def get_draft_kv_cache_layer_names(self) -> list[str]:
+        return [layer.self_attn.attn.layer_name for layer in self.model.layers]
+
     def get_draft_attn_causal(self) -> list[bool]:
-        # GLM MLA DFlash training exposes the whole current draft block to each
-        # query. sliding_window_non_causal only controls sliding-window layers;
-        # it does not make this checkpoint's full-attention layers causal.
-        return [False] * len(self.model.layers)
+        return [
+            layer_type == "sliding_attention" and not getattr(self.config, "sliding_window_non_causal", False)
+            for layer_type in _draft_layer_types(self.config, len(self.model.layers))
+        ]
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         align_draft_weights(self, self.model.context_proj, vllm_config)
@@ -230,17 +258,32 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         normalized = []
         included = set()
+        aliases = {
+            "fc.weight": "context_proj.weight",
+            "hidden_norm.weight": "context_norm.weight",
+            "norm.weight": "final_norm.weight",
+        }
         for name, weight in weights:
             if name == "t2d":
                 continue
             if name == "d2t":
                 name = "draft_id_to_target_id"
-            if name == "norm.weight":
-                name = "final_norm.weight"
+            name = aliases.get(name, name)
             if name != "draft_id_to_target_id" and not name.startswith("lm_head."):
                 name = f"model.{name}"
             included.add(name)
             normalized.append((name, weight))
+        # These projections are replicated even when the attention weights are
+        # TP-sharded, so their checkpoint shapes can be checked before loading.
+        if isinstance(self, nn.Module):
+            parameters = dict(self.named_parameters())
+            for name, weight in normalized:
+                if name in ("model.context_proj.weight", "model.context_norm.weight", "model.final_norm.weight"):
+                    expected = parameters[name].shape
+                    if weight.shape != expected:
+                        raise ValueError(
+                            f"GLM MLA DSpark {name} shape {tuple(weight.shape)} must be {tuple(expected)}."
+                        )
         self.has_own_embed_tokens = "model.embed_tokens.weight" in included
         self.has_own_lm_head = "lm_head.weight" in included
         if self.draft_id_to_target_id is not None and not {"draft_id_to_target_id", "lm_head.weight"} <= included:
@@ -255,6 +298,12 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
             skipped["embed_tokens"] = None
         if not self.has_own_lm_head:
             skipped["lm_head"] = None
-        return AutoWeightsLoader(self).load_weights(
+        loaded = AutoWeightsLoader(self).load_weights(
             normalized, mapper=self.hf_to_vllm_mapper | WeightsMapper(orig_to_new_substr=skipped)
         )
+        if isinstance(self, nn.Module):
+            required = {name for name in parameters if not any(part in name for part in skipped)}
+            missing = required - loaded
+            if missing:
+                raise ValueError(f"GLM MLA DSpark is missing required weights: {sorted(missing)}")
+        return loaded

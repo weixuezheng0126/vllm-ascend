@@ -10,6 +10,7 @@ import torch
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 from vllm_ascend.models import qwen3_dflash2, qwen3_dspark
+from vllm_ascend.models.glm5_dspark import Glm5DSparkForCausalLM
 from vllm_ascend.models.kimi_k3_dspark import AscendK3DSparkForCausalLM
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
@@ -59,6 +60,7 @@ def test_post_process_receives_target_config_after_loading(monkeypatch, fail):
     [
         (AscendQwen3DSparkForCausalLM, "fc", 2),
         (AscendK3DSparkForCausalLM, "context_proj", 2),
+        (Glm5DSparkForCausalLM, "context_proj", 5),
         (DFlash2Qwen3ForCausalLM, "fc", 6),
     ],
 )

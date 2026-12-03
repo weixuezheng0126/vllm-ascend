@@ -321,11 +321,30 @@ def _normalize_glm_mla_dspark(self):
     if draft is None or not isinstance(config, SpeculatorsConfig):
         return
     source, _ = SpeculatorsConfig.get_config_dict(draft.model)
-    if "Glm5DSparkForCausalLM" not in (source.get("architectures") or ()):
+    legacy_glm = "Glm5DSparkForCausalLM" in (source.get("architectures") or ())
+    layer_config = source.get("transformer_layer_config") or {}
+    speculators_config = source.get("speculators_config") or {}
+    glm_speculators = (
+        source.get("speculators_model_type") == "dspark"
+        and speculators_config.get("algorithm") == "dspark"
+        and layer_config.get("model_type") == "glm5_dspark"
+        and "GlmMoeDsaForCausalLM" in (speculators_config.get("verifier", {}).get("architectures") or ())
+    )
+    if not legacy_glm and not glm_speculators:
         return
     mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
-    if any(not isinstance(getattr(config, name, None), int) or getattr(config, name) <= 0 for name in mla_fields):
+    if any(type(getattr(config, name, None)) is not int or getattr(config, name) <= 0 for name in mla_fields):
         raise ValueError("Glm5DSparkForCausalLM requires dense MLA projection dimensions; cannot use GQA weights.")
+    aux_ids = getattr(config, "eagle_aux_hidden_state_layer_ids", None)
+    if aux_ids is not None and (
+        not isinstance(aux_ids, (list, tuple))
+        or not aux_ids
+        or any(type(index) is not int or index < 0 for index in aux_ids)
+        or list(aux_ids) != sorted(set(aux_ids))
+    ):
+        raise ValueError("GLM MLA DSpark auxiliary IDs must be ordered unique target-layer boundaries.")
+    if "sliding_window_non_causal" in source:
+        config.sliding_window_non_causal = source["sliding_window_non_causal"]
     config.architectures = ["Glm5DSparkForCausalLM"]
     self.update_arch_()
     draft.model_arch_config = replace(draft.model_arch_config, is_deepseek_mla=True)

@@ -110,6 +110,7 @@ from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
+    get_kv_cache_tensor_layers,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -1319,6 +1320,21 @@ class NPUWorker(WorkerBase):
         """Allocate NPU KV cache with the specified kv_cache_config."""
         speculator = getattr(self.model_runner, "speculator", None)
         speculative = self.vllm_config.speculative_config
+        if (
+            speculative is not None
+            and speculative.method == "dspark"
+            and self.vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            # PP keeps empty groups to preserve scheduler group IDs, but
+            # their draft descriptors belong only to the final stage. Both
+            # allocation and connector registration need this worker's plan.
+            kv_cache_config = copy.deepcopy(kv_cache_config)
+            local_layer_names = {name for group in kv_cache_config.kv_cache_groups for name in group.layer_names}
+            kv_cache_config.kv_cache_tensors = [
+                tensor
+                for tensor in kv_cache_config.kv_cache_tensors
+                if any(name in local_layer_names for name in get_kv_cache_tensor_layers(tensor))
+            ]
         if (
             speculative is not None
             and speculative.method == "dspark"

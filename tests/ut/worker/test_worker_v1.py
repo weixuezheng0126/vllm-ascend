@@ -60,11 +60,15 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
 
                     group = None if use_v2 and sp_enabled else tp_group.return_value
                     if forward_pass:
-                        pp_group.return_value.irecv_tensor_dict.assert_called_once_with(all_gather_group=group)
+                        pp_group.return_value.irecv_tensor_dict.assert_called_once_with(
+                            all_gather_group=group, all_gather_tensors={"pp_transport_topk_indices_0": False}
+                        )
                     else:
                         pp_group.return_value.irecv_tensor_dict.assert_not_called()
                     pp_group.return_value.isend_tensor_dict.assert_called_once_with(
-                        output.tensors, all_gather_group=group
+                        output.tensors,
+                        all_gather_group=group,
+                        all_gather_tensors={"pp_transport_topk_indices_0": False},
                     )
 
 

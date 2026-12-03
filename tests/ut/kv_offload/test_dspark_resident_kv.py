@@ -211,6 +211,7 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
         speculative_config=SimpleNamespace(method=method),
         kv_transfer_config=transfer,
         model_config=SimpleNamespace(enable_sleep_mode=False),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(draft_attn_layer_names={"draft.attn"}), initialize_kv_cache=Mock()

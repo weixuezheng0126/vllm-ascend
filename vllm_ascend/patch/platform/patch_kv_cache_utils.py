@@ -276,7 +276,13 @@ def group_and_unify_kv_cache_specs(
     Group the KV cache specs and unify each group into one UniformTypeKVCacheSpecs.
     Currently, this is only used for DeepseekV4.
     """
-    if not any(isinstance(spec, SlidingWindowMLASpec) for spec in kv_cache_spec.values()):
+    # This planner assumes two compressed full-MLA buckets followed by SWA,
+    # with SWA pages no larger than a full bucket. Dense BF16 drafts attached
+    # to an FP8 GLM target must use the generic hybrid planner instead.
+    if not any(isinstance(spec, SlidingWindowMLASpec) for spec in kv_cache_spec.values()) or not any(
+        isinstance(spec, MLAAttentionSpec) and getattr(spec, "model_version", None) == "deepseek_v4"
+        for spec in kv_cache_spec.values()
+    ):
         return None
 
     logical_block_specs: dict[int, dict[str, KVCacheSpec]] = defaultdict(dict)

@@ -83,6 +83,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     KVCacheSpec,
     MambaSpec,
+    SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import (
@@ -852,6 +853,56 @@ class NPUModelRunner(GPUModelRunner):
         hf_config = draft_model_config.hf_config
         architectures = getattr(hf_config, "architectures", ()) or ()
         return getattr(hf_config, "model_type", None) == "qwen3" and "Qwen3DSparkModel" in architectures
+
+    def _configure_aux_hidden_state_outputs(self) -> None:
+        pp_group = get_pp_group()
+        speculative_config = getattr(self, "speculative_config", None)
+        uses_dspark = speculative_config is not None and speculative_config.use_dspark()
+        should_configure = (
+            self.use_aux_hidden_state_outputs
+            if pp_group.world_size == 1
+            else self._eagle3_uses_aux_hidden_state() or uses_dspark
+        )
+        if not should_configure:
+            return
+
+        from vllm.model_executor.models.interfaces import supports_eagle3
+
+        if not supports_eagle3(self.model):
+            raise RuntimeError("Model does not support EAGLE3 interface but aux_hidden_state_outputs was requested")
+        aux_layers = self._get_eagle3_aux_layers_from_config()
+        if not aux_layers:
+            aux_layers = self.model.get_eagle3_default_aux_hidden_state_layers()
+        self.model.set_aux_hidden_state_layers(aux_layers)
+        if uses_dspark:
+            set_capture_mode = getattr(self.model, "set_dspark_aux_capture_materialized", None)
+            if set_capture_mode is not None:
+                materialized = self._draft_uses_qwen3_gqa_dspark()
+                set_capture_mode(materialized)
+                logger.info(
+                    "Kimi K3 DSpark auxiliary capture uses %s stream.",
+                    "materialized GQA" if materialized else "raw MLA",
+                )
+
+        if pp_group.world_size <= 1:
+            return
+        inner_model = self.model
+        if hasattr(inner_model, "get_language_model"):
+            inner_model = inner_model.get_language_model()
+        elif hasattr(inner_model, "language_model"):
+            language_model = inner_model.language_model
+            inner_model = language_model() if callable(language_model) else language_model
+        if hasattr(inner_model, "model"):
+            inner_model = inner_model.model
+        # Deepseek/GLM already transport after-layer, materialized auxiliary
+        # states. The legacy wrapper uses a different boundary and signature.
+        if getattr(inner_model, "supports_aux_hidden_states_over_pp", False):
+            self.model.make_empty_intermediate_tensors = inner_model.make_empty_intermediate_tensors
+            return
+        from vllm_ascend.patch.worker.patch_v1.patch_eagle3_pp_aux import patch_eagle3_pp_aux_propagation
+
+        if patch_eagle3_pp_aux_propagation(inner_model):
+            self.model.make_empty_intermediate_tensors = inner_model.make_empty_intermediate_tensors
 
     def _use_aclgraph(self) -> bool:
         return (
@@ -4748,60 +4799,7 @@ class NPUModelRunner(GPUModelRunner):
                 with get_tp_context(self.drafter), self._jit_warmup_window():
                     self.drafter.load_model(self.model)
 
-            pp_group = get_pp_group()
-            should_configure_aux_hidden_states = (
-                self.use_aux_hidden_state_outputs
-                if pp_group.world_size == 1
-                else self._eagle3_uses_aux_hidden_state()
-            )
-            if should_configure_aux_hidden_states:
-                from vllm.model_executor.models.interfaces import supports_eagle3
-
-                if not supports_eagle3(self.model):
-                    raise RuntimeError(
-                        "Model does not support EAGLE3 interface but "
-                        "aux_hidden_state_outputs was requested"
-                    )
-
-                aux_layers = self._get_eagle3_aux_layers_from_config()
-                if not aux_layers:
-                    aux_layers = self.model.get_eagle3_default_aux_hidden_state_layers()
-                self.model.set_aux_hidden_state_layers(aux_layers)
-                if self.speculative_config.use_dspark():
-                    set_capture_mode = getattr(
-                        self.model,
-                        "set_dspark_aux_capture_materialized",
-                        None,
-                    )
-                    if set_capture_mode is not None:
-                        materialized = self._draft_uses_qwen3_gqa_dspark()
-                        set_capture_mode(materialized)
-                        logger.info(
-                            "Kimi K3 DSpark auxiliary capture uses %s stream.",
-                            "materialized GQA" if materialized else "raw MLA",
-                        )
-
-                if pp_group.world_size > 1:
-                    inner_model = self.model
-                    if hasattr(inner_model, "get_language_model"):
-                        inner_model = inner_model.get_language_model()
-                    elif hasattr(inner_model, "language_model"):
-                        language_model = inner_model.language_model
-                        inner_model = (
-                            language_model()
-                            if callable(language_model)
-                            else language_model
-                        )
-                    if hasattr(inner_model, "model"):
-                        inner_model = inner_model.model
-                    from vllm_ascend.patch.worker.patch_v1.patch_eagle3_pp_aux import (
-                        patch_eagle3_pp_aux_propagation,
-                    )
-
-                    if patch_eagle3_pp_aux_propagation(inner_model):
-                        self.model.make_empty_intermediate_tensors = (
-                            inner_model.make_empty_intermediate_tensors
-                        )
+            self._configure_aux_hidden_state_outputs()
 
             if self.lora_config:
                 self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
@@ -5212,7 +5210,7 @@ class NPUModelRunner(GPUModelRunner):
         return supports_strided_mla_cache(self.vllm_config, attn_module, kv_cache_spec)
 
     def _get_attention_kv_cache_dims(self, layer_name: str, kv_cache_spec: AttentionSpec) -> tuple[int, int]:
-        if isinstance(kv_cache_spec, AscendMLAAttentionSpec):
+        if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, AscendSlidingWindowMLASpec)):
             attn_layers = get_layers_from_vllm_config(
                 self.vllm_config,
                 AttentionLayerBase,
@@ -6258,7 +6256,7 @@ class NPUModelRunner(GPUModelRunner):
                         # even though its page is padded to the hybrid common
                         # size. Use the main-lane page contract, rather than the
                         # legacy shared-layer heuristic, to strip that padding.
-                        if not isinstance(current_kv_cache_spec, AscendMLAAttentionSpec):
+                        if not isinstance(current_kv_cache_spec, (AscendMLAAttentionSpec, AscendSlidingWindowMLASpec)):
                             attn_tensor_size = int(np.prod(kv_cache_shape[1:])) * get_dtype_size(
                                 current_kv_cache_spec.dtype
                             )
@@ -6299,7 +6297,7 @@ class NPUModelRunner(GPUModelRunner):
                                 assert raw_v_tensor.numel() >= rope_size
                                 raw_k_tensor = raw_k_tensor[:nope_size]
                                 raw_v_tensor = raw_v_tensor[:rope_size]
-                    if not isinstance(current_kv_cache_spec, AscendMLAAttentionSpec):
+                    if not isinstance(current_kv_cache_spec, (AscendMLAAttentionSpec, AscendSlidingWindowMLASpec)):
                         k_shape = kv_cache_shape[1:]
                         if hasattr(current_kv_cache_spec, "head_size_v"):
                             v_shape = (*kv_cache_shape[1:-1], current_kv_cache_spec.head_size_v)
@@ -6696,7 +6694,7 @@ class NPUModelRunner(GPUModelRunner):
                     kv_cache_spec[layer_name] = spec
                     attn_layer_names.add(layer_name)
             elif isinstance(attn_module, MLAAttention):
-                if self.use_sparse or getattr(
+                if (self.use_sparse and not getattr(attn_module.impl, "is_draft_model", False)) or getattr(
                     getattr(attn_module, "impl", None), "enable_sparse_sfa_c8", False
                 ) or getattr(
                     getattr(attn_module, "impl", None), "enable_sparse_sfa_turboquant", False
@@ -6745,6 +6743,23 @@ class NPUModelRunner(GPUModelRunner):
                         indexes_kv_by_block_stride=indexes_kv_by_block_stride,
                     )
                 elif spec := attn_module.get_kv_cache_spec(self.vllm_config):
+                    if isinstance(spec, SlidingWindowMLASpec):
+                        # The draft owns dense BF16 KV even when the target
+                        # uses sparse/quantized KV or host offloading.
+                        kv_cache_spec[layer_name] = AscendSlidingWindowMLASpec(
+                            block_size=spec.block_size,
+                            num_kv_heads=spec.num_kv_heads,
+                            head_size=spec.head_size,
+                            dtype=spec.dtype,
+                            cache_dtype_str=spec.cache_dtype_str,
+                            sliding_window=spec.sliding_window,
+                            extra_retained_tokens=spec.extra_retained_tokens,
+                            page_size_padded=spec.page_size_padded,
+                            dcp_sharded=spec.dcp_sharded,
+                            max_tp_shards=spec.max_tp_shards,
+                        )
+                        attn_layer_names.add(layer_name)
+                        continue
                     if getattr(attn_module.impl, "fa_quant_layer", False):
                         head_size = attn_module.head_size + attn_module.qk_rope_head_dim
                         dtype, cache_dtype_str = attn_module.impl.dtype, None

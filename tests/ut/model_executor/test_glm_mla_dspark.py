@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MLA DSpark compatibility tests; these do not claim PD inference coverage."""
 
+import json
+from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -47,7 +50,8 @@ def test_full_mla_draft_block_is_bidirectional(sliding_window_non_causal):
     assert Glm5DSparkForCausalLM.get_draft_attn_causal(model) == [False] * 5
 
 
-def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
+@pytest.mark.parametrize("sliding", [False, True])
+def test_mla_cache_spec_matches_query_metadata(monkeypatch, sliding):
     config = SimpleNamespace(
         hidden_size=32,
         num_attention_heads=4,
@@ -60,8 +64,11 @@ def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
         num_hidden_layers=5,
         rms_norm_eps=1e-5,
         rope_parameters={"rope_type": "default", "rope_theta": 8000000},
+        layer_types=["sliding_attention" if sliding else "full_attention"] * 5,
+        sliding_window=2048,
+        sliding_window_non_causal=False,
     )
-    attention = object()
+    attention = SimpleNamespace()
     model = Glm5DSparkMLAAttention.__new__(Glm5DSparkMLAAttention)
     nn.Module.__init__(model)
     for name in ("DeepSeekV2FusedQkvAProjLinear", "ColumnParallelLinear", "RowParallelLinear", "RMSNorm"):
@@ -76,8 +83,10 @@ def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
         Glm5DSparkMLAAttention.__init__(
             model, vllm_config=SimpleNamespace(cache_config=object()), config=config, prefix="draft.layers.0.self_attn"
         )
-    assert initialize.call_args.kwargs.get("non_causal_multi_token_decode", False) is True
+    assert initialize.call_args.kwargs.get("non_causal_multi_token_decode", False) is not sliding
+    assert initialize.call_args.kwargs.get("sliding_window") == (2048 if sliding else None)
     assert model.attn is attention
+    assert model.attn.is_draft_layer
 
 
 def test_aux_projection_preserves_order_not_mean_pooling():
@@ -215,4 +224,91 @@ def test_glm_architecture_with_gqa_weights_is_rejected(monkeypatch):
         SpeculatorsConfig, "get_config_dict", lambda *_: ({"architectures": ["Glm5DSparkForCausalLM"]}, {})
     )
     with pytest.raises(ValueError, match="cannot use GQA"):
+        patch_speculative_config._normalize_glm_mla_dspark(spec)
+
+
+@pytest.fixture
+def glm53_source():
+    return json.loads((Path(__file__).parent / "fixtures/glm53_dspark_config.json").read_text())
+
+
+@pytest.mark.parametrize("non_causal", [False, True])
+def test_real_glm53_speculators_config_selects_mla(monkeypatch, glm53_source, non_causal):
+    @dataclass
+    class Arch:
+        is_deepseek_mla: bool = False
+
+    glm53_source["sliding_window_non_causal"] = non_causal
+    converted = SpeculatorsConfig.extract_transformers_pre_trained_config(deepcopy(glm53_source))
+    config = SpeculatorsConfig(**converted)
+    draft = SimpleNamespace(hf_config=config, model="/models/draft", model_arch_config=Arch())
+    spec = SimpleNamespace(draft_model_config=draft, update_arch_=MagicMock())
+    monkeypatch.setattr(SpeculatorsConfig, "get_config_dict", lambda *_: (glm53_source, {}))
+    patch_speculative_config._normalize_glm_mla_dspark(spec)
+    assert config.architectures == ["Glm5DSparkForCausalLM"]
+    assert config.sliding_window_non_causal is non_causal
+    assert config.eagle_aux_hidden_state_layer_ids == [2, 20, 39, 58, 75]
+    assert config.target_layer_ids == [1, 19, 38, 57, 74]
+    assert draft.model_arch_config.is_deepseek_mla
+
+
+@pytest.mark.parametrize("non_causal", [False, True])
+def test_sliding_layers_follow_training_causality(non_causal):
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=[object()] * 3),
+        config=SimpleNamespace(
+            layer_types=["sliding_attention", "full_attention", "sliding_attention"],
+            sliding_window_non_causal=non_causal,
+        ),
+    )
+    assert Glm5DSparkForCausalLM.get_draft_attn_causal(model) == [not non_causal, False, not non_causal]
+
+
+def test_real_glm53_projection_names_are_loaded():
+    model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=4),
+        target_vocab_size=4,
+        draft_id_to_target_id=None,
+        hf_to_vllm_mapper=Glm5DSparkForCausalLM.hf_to_vllm_mapper,
+    )
+    loader = MagicMock()
+    weights = [(name, torch.ones(2)) for name in ("fc.weight", "hidden_norm.weight", "norm.weight")]
+    with patch("vllm_ascend.models.glm5_dspark.AutoWeightsLoader", return_value=loader):
+        Glm5DSparkForCausalLM.load_weights(model, weights)
+    assert [name for name, _ in loader.load_weights.call_args.args[0]] == [
+        "model.context_proj.weight",
+        "model.context_norm.weight",
+        "model.final_norm.weight",
+    ]
+    assert not model.has_own_embed_tokens and not model.has_own_lm_head
+
+
+@pytest.mark.parametrize("case", ["missing", "shape"])
+def test_glm_projection_weights_fail_early(case):
+    draft = Glm5DSparkForCausalLM.__new__(Glm5DSparkForCausalLM)
+    nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(vocab_size=4)
+    draft.target_vocab_size = 4
+    draft.draft_id_to_target_id = None
+    draft.model = nn.Module()
+    draft.model.context_proj = nn.Linear(6, 2, bias=False)
+    draft.model.context_norm = nn.LayerNorm(2, bias=False)
+    draft.model.final_norm = nn.LayerNorm(2, bias=False)
+    weights = [("hidden_norm.weight", torch.ones(2)), ("norm.weight", torch.ones(2))]
+    if case == "shape":
+        weights.append(("fc.weight", torch.ones(2, 2)))
+    with pytest.raises(ValueError, match="missing|required|shape"):
+        draft.load_weights(weights)
+
+
+@pytest.mark.parametrize("ids", [[2, 2], [20, 2], [-1], [True]])
+def test_glm_aux_ids_are_validated_before_loading(monkeypatch, glm53_source, ids):
+    glm53_source["aux_hidden_state_layer_ids"] = ids
+    converted = SpeculatorsConfig.extract_transformers_pre_trained_config(deepcopy(glm53_source))
+    spec = SimpleNamespace(
+        draft_model_config=SimpleNamespace(hf_config=SpeculatorsConfig(**converted), model="/models/draft"),
+        update_arch_=MagicMock(),
+    )
+    monkeypatch.setattr(SpeculatorsConfig, "get_config_dict", lambda *_: (glm53_source, {}))
+    with pytest.raises(ValueError, match="ordered unique"):
         patch_speculative_config._normalize_glm_mla_dspark(spec)

@@ -991,6 +991,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
+        self.sliding_window = sliding_window
 
         # MLA Args
         self.q_lora_rank = kwargs["q_lora_rank"]
@@ -1154,7 +1155,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                     softmax_lse,
                     dequant_scale_q_nope,
                     fak_descale_float,
-                ) = param
+                ) = param[:18]
                 if _EXTRA_CTX.is_draft_model:
                     draft_step = attn_count // num_layers
                     attn_metadata_current = attn_metadata[draft_step]
@@ -1189,6 +1190,8 @@ class AscendMLAImpl(MLAAttentionImpl):
                         "dequant_scale_key": fak_descale_float,
                         "dequant_scale_value": fak_descale_float,
                     }
+                if len(param) > 18:
+                    extra_args.update(param[18])
 
                 torch.npu.graph_task_update_begin(update_stream, handle)
                 torch_npu.npu_fused_infer_attention_score_v2.out(
@@ -2913,6 +2916,17 @@ class AscendMLAImpl(MLAAttentionImpl):
             "actual_seq_qlen": actual_seq_lengths,
             "actual_seq_kvlen": decode_meta.seq_lens_list,
         }
+        window_args = {}
+        if getattr(self, "sliding_window", None) is not None:
+            # The training window includes the current key. FIA pre_tokens
+            # counts only preceding keys; use native per-query boundaries.
+            sparse_mode = 4
+            attn_mask = decode_meta.attn_mask
+            window_args = dict(
+                pre_tokens=self.sliding_window - 1,
+                next_tokens=0 if attn_metadata.causal else self.sliding_window - 1,
+            )
+            common_kwargs.update(sparse_mode=sparse_mode, atten_mask=attn_mask, **window_args)
         common_kwargs["query_rope"] = q_pe
         common_kwargs["key_rope"] = k_pe
         if self.fa_quant_layer:
@@ -2971,6 +2985,8 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )  # type: ignore
             else:
                 attn_params = attn_params + (None, None)  # type: ignore
+            if window_args:
+                attn_params = attn_params + (window_args,)  # type: ignore
 
             if workspace is None:
                 workspace = torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(

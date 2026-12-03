@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -62,6 +62,9 @@ def apply_dspark_resident_kv_specs(
     )
     for name in names & specs.keys():
         spec = specs[name]
+        if isinstance(spec, AscendSlidingWindowMLASpec):
+            # Sliding MLA has no host-storage layout; keep its window intact.
+            continue
         if not isinstance(spec, AscendMLAAttentionSpec):
             raise ValueError("Sparse KV offload currently requires an MLA DSpark draft checkpoint.")
         # Preserve dtype, non-causal attention and CP layout; change placement only.

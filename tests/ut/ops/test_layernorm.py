@@ -90,6 +90,59 @@ def test_RMSNorm_creates_bias_from_quant_description(default_vllm_config):
     assert not layer.bias.requires_grad
 
 
+@pytest.mark.parametrize("allocated_bias", [False, True])
+def test_residual_norm_without_loaded_bias_uses_native_operator(monkeypatch, allocated_bias):
+    layer = ascend_layernorm.AscendRMSNorm.__new__(ascend_layernorm.AscendRMSNorm)
+    torch.nn.Module.__init__(layer)
+    layer.weight = torch.nn.Parameter(torch.linspace(0.5, 1.5, 8))
+    layer.bias = torch.nn.Parameter(torch.full((8,), 100.0)) if allocated_bias else None
+    layer.bias_loaded = False
+    layer.variance_epsilon = 1e-5
+    x = torch.arange(32, dtype=torch.float32).view(4, 8) / 10
+    residual = torch.flip(x, dims=[-1])
+    expected_sum = x + residual
+    expected = expected_sum * torch.rsqrt(expected_sum.square().mean(-1, keepdim=True) + 1e-5) * layer.weight
+
+    def native_add_norm(x, residual, weight, eps):
+        added = x + residual
+        return added * torch.rsqrt(added.square().mean(-1, keepdim=True) + eps) * weight, None, added
+
+    native = MagicMock(side_effect=native_add_norm)
+    monkeypatch.setattr("torch_npu.npu_add_rms_norm", native)
+    monkeypatch.setattr(
+        ascend_layernorm,
+        "enable_custom_op",
+        MagicMock(side_effect=AssertionError("Unbiased norm must not require aclnnAddRmsNormBias")),
+    )
+    actual, actual_sum = layer.forward_oot(x, residual)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_sum, expected_sum)
+    native.assert_called_once()
+
+
+def test_residual_norm_with_loaded_bias_preserves_fused_operator(monkeypatch):
+    layer = ascend_layernorm.AscendRMSNorm.__new__(ascend_layernorm.AscendRMSNorm)
+    torch.nn.Module.__init__(layer)
+    layer.weight = torch.nn.Parameter(torch.ones(8))
+    layer.bias = torch.nn.Parameter(torch.linspace(-1, 1, 8))
+    layer.bias_loaded = True
+    layer.variance_epsilon = 1e-5
+    x = torch.arange(32, dtype=torch.float32).view(4, 8) / 10
+    residual = torch.flip(x, dims=[-1])
+    added = x + residual
+    expected = added * torch.rsqrt(added.square().mean(-1, keepdim=True) + 1e-5) + layer.bias
+    fused = MagicMock(return_value=(expected, None, added))
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_add_rms_norm_bias", fused)
+    monkeypatch.setattr(ascend_layernorm, "enable_custom_op", MagicMock())
+    native = MagicMock(side_effect=AssertionError("Loaded bias must use the fused bias operator"))
+    monkeypatch.setattr("torch_npu.npu_add_rms_norm", native)
+    actual, actual_sum = layer.forward_oot(x, residual)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_sum, added)
+    fused.assert_called_once_with(x, residual, layer.weight, layer.bias, 1e-5)
+    native.assert_not_called()
+
+
 def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
     layer = FusedRMSNormGated(hidden_size=8, eps=1e-6, activation="sigmoid")
     x = torch.randn(1, 4, 2, 8)

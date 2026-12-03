@@ -86,6 +86,12 @@ class AscendRMSNorm(RMSNorm):
         import torch_npu
 
         if residual is not None:
+            if not self.bias_loaded:
+                # Dense BF16 drafts have no norm bias. Use the native op so
+                # they also run on CANN builds without aclnnAddRmsNormBias.
+                x, _, residual = torch_npu.npu_add_rms_norm(x, residual, self.weight, self.variance_epsilon)
+                return x, residual
+
             import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401, PLC0415
 
             enable_custom_op()

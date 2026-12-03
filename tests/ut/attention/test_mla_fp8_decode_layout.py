@@ -3,6 +3,7 @@
 """Exercise the FIA output-to-V-projection contract with token/head values."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -235,3 +236,28 @@ def test_fp8_fusion_respects_transpose_bmm_limit(monkeypatch, speculative, captu
         params = graph_params.attn_params[num_tokens][0]
         assert params[6] == ("TND" if speculative else "BNSD")
         assert params[14] is fia.output
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("capturing", [False, True])
+def test_draft_sliding_window_reaches_fia(monkeypatch, causal, capturing):
+    impl, preprocess, metadata, expected, fia, params, _ = _make_decode(
+        monkeypatch, 4, True, "bf16", PADDED_HEADS, capturing=capturing
+    )
+    impl.sliding_window = 2048
+    metadata.causal = causal
+    actual = impl._forward_decode(preprocess, BLOCK_SIZE, metadata)
+    torch.testing.assert_close(actual.view_as(expected), expected, rtol=0, atol=0)
+    assert fia.kwargs["sparse_mode"] == 4
+    assert fia.kwargs["pre_tokens"] == 2047
+    assert fia.kwargs["next_tokens"] == (0 if causal else 2047)
+    assert fia.kwargs["atten_mask"] is metadata.decode.attn_mask
+    if capturing:
+        monkeypatch.setattr(torch.npu, "stream", lambda *_: nullcontext())
+        monkeypatch.setattr(torch.npu, "graph_task_update_begin", MagicMock())
+        monkeypatch.setattr(torch.npu, "graph_task_update_end", MagicMock())
+        context = SimpleNamespace(attn_metadata={"draft_layer": metadata})
+        AscendMLAImpl.update_graph_params(MagicMock(), context, 4)
+        assert fia.kwargs["sparse_mode"] == 4
+        assert fia.kwargs["pre_tokens"] == 2047
+        assert fia.kwargs["next_tokens"] == (0 if causal else 2047)

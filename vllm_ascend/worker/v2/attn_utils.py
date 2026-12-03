@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -54,6 +54,7 @@ from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -264,7 +265,13 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention):
+        if isinstance(attn_module, MLAAttention) and isinstance(spec, SlidingWindowMLASpec):
+            # Preserve the draft's window and BF16 dtype before target SFA
+            # quantization or host placement can affect this dense cache.
+            if not isinstance(spec, AscendSlidingWindowMLASpec):
+                values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
+                spec = AscendSlidingWindowMLASpec(**values)
+        elif isinstance(attn_module, MLAAttention):
             cache_sparse_sfa_c8 = False
             cache_sparse_sfa_turboquant = False
             if getattr(attn_module.impl, "fa_quant_layer", False):
@@ -312,7 +319,11 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
                 dtype=dtype,
                 cache_dtype_str=cache_dtype_str,
                 cache_sparse_sfa_c8=cache_sparse_sfa_c8,
-                store_on_host=enable_sfa(vllm_config) and get_ascend_config().sparse_kv_offload_config.enabled,
+                store_on_host=(
+                    not getattr(attn_module, "is_draft_layer", False)
+                    and enable_sfa(vllm_config)
+                    and get_ascend_config().sparse_kv_offload_config.enabled
+                ),
                 cache_sparse_sfa_turboquant=cache_sparse_sfa_turboquant,
                 non_causal_multi_token_decode=spec.non_causal_multi_token_decode,
                 model_version=model_version,
@@ -739,7 +750,7 @@ def _get_attention_kv_cache_dims(
     layer_name: str,
     kv_cache_spec: AttentionSpec,
 ) -> tuple[int, int]:
-    if isinstance(kv_cache_spec, AscendMLAAttentionSpec):
+    if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, AscendSlidingWindowMLASpec)):
         attn_layers = get_layers_from_vllm_config(get_current_vllm_config(), AttentionLayerBase, [layer_name])
         attn_layer = attn_layers[layer_name]
         if not isinstance(attn_layer, MLAAttention):
@@ -1309,7 +1320,10 @@ def _allocate_kv_cache(
     layerwise_aliases: dict[str, str] = {}
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
-        if not shared_names:
+        # PP planning retains descriptors for empty groups so every stage
+        # uses the same scheduler block IDs. The earlier stages do not own
+        # the final stage's draft layers and must not allocate those tensors.
+        if not shared_names or not any(name in layer_kv_cache_spec for name in shared_names):
             continue
 
         # Only the layerwise planner's zero-stride descriptors share a
@@ -1525,6 +1539,14 @@ def _allocate_kv_cache(
                     get_tensor_model_parallel_rank(),
                     get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache,
                     lambda size, align: _allocate_int8_cache_tensor(size, align, device),
+                )
+        elif isinstance(example_spec, AscendSlidingWindowMLASpec):
+            for layer_name in shared_names:
+                layer_spec = layer_kv_cache_spec[layer_name]
+                k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
+                component_bytes = kv_cache_config.num_blocks * layer_spec.block_size * get_dtype_size(layer_spec.dtype)
+                kv_cache_raw_tensors[layer_name] = tuple(
+                    _allocate_int8_cache_tensor(component_bytes * dim, alignment, device) for dim in (k_dim, v_dim)
                 )
         elif enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(example_spec):
             k_size = kv_cache_tensor_size
@@ -2127,7 +2149,7 @@ def _reshape_kv_cache_v2(
                 cache = torch.as_strided(typed_slot, size=shape, stride=tuple(strides))
                 kv_caches[layer_name] = (cache,)
                 continue
-            if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
+            if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec, AscendSlidingWindowMLASpec)):
                 num_blocks_, block_size_, num_kv_heads, _ = kv_cache_shape
                 k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
                 k_shape = (num_blocks_, block_size_, num_kv_heads, k_dim)
@@ -2171,7 +2193,7 @@ def _reshape_kv_cache_v2(
             else:
                 if k_dtype != v_dtype:
                     raise ValueError("Combined hybrid K/V cache requires matching K/V dtypes.")
-                if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
+                if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec, AscendSlidingWindowMLASpec)):
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )
