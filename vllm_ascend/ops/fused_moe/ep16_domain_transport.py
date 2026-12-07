@@ -1,31 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ascend 950PR grouped-EP dispatch as a one-shot FP4 packet exchange.
+"""Ascend 950PR grouped-EP dispatch: lane PCIe exchange + in-domain MC2.
 
-The MoE input is token-split across the EP group, so a token on rank ``s``
-can route to experts owned by any rank. The exchange rides a single
-EP-world-wide communicator — for single-domain EP the framework EP group
-itself, otherwise one dedicated HCCL group over all EP ranks — and needs no
-other groups:
+The 950PR EP world is built from four-rank UB domains: every EP group is a
+contiguous block of physical ranks, so each ``DOMAIN_SIZE``-rank slice is one
+UB domain and the ranks at the same lane across domains (``ep_rank % 4``) sit
+on the host's fastest cross-domain links. Tokens on one rank can route to
+experts owned by any rank of the EP world, and the exchange splits that
+movement by distance:
 
-1. Dispatch: the source quantizes each token once (``npu_dynamic_mx_quant``)
-   and packs fixed-capacity FP4 packets per destination rank — every rank
-   receives ``rows`` packets from every peer carrying the FP4 rows, E8M0
-   scales and routing slots routed to that rank's experts — and one
-   ``all_to_all_single`` lands each packet on its owner. Expert ownership
-   is static, so no relay hop is needed.
-2. Combine: each rank scatters its weighted GMM2 output onto canonical rows
-   laid out by source rank, ``row = src_rank * rows + r``, and one
-   ``reduce_scatter_tensor`` returns each rank exactly its own token rows
-   (the sum of every rank's contribution to them).
+1. Cross-domain (lane PCIe exchange): the source packs fixed-capacity BF16
+   packets per destination UB domain — every rank receives ``rows`` packets
+   from each same-lane peer carrying the raw rows plus the routing slots that
+   target that domain's experts — and one ``all_to_all_single`` on the lane
+   group (one rank per domain) lands each packet on its domain. The packet
+   count per rank shrinks from ``EP - 1`` to ``DOMAINS - 1`` and every packet
+   rides a same-lane link.
+2. In-domain (fused MC2): the joined rows — every token routed to this
+   domain, replicated on each domain member over its own lane — feed
+   ``npu_moe_distribute_dispatch_v2`` over the four-rank domain communicator.
+   The operator performs the intra-domain exchange, permutation and expert
+   counting in one fused op and quantizes the BF16 rows to FP4
+   (``quant_mode=4``) exactly like the flat MC2 dispatch contract, so the
+   grouped matmuls consume the result unchanged. The quantization runs after
+   the join instead of at the source: the wire carries uncompressed BF16,
+   which is still less cross-rank traffic than a full-EP FP4 exchange while
+   keeping every operator mode identical to the proven flat path.
+   ``npu_moe_distribute_combine_v2`` reverses the dispatch after GMM2.
+3. Return (lane reduce-scatter): the combine output of each domain member
+   covers every token routed to this domain, weighted by that member's owned
+   slots; one ``reduce_scatter_tensor`` on the lane group sums the domain
+   members' contributions and returns each rank exactly its own token rows.
 
-Each rank keeps the received slots — all owned by its own experts — via a
-local device-side sort and runs the grouped matmuls on the received FP4 rows
-exactly like the flat MC2 dispatch contract (quant_mode=4).
-
-Every tensor shape is static and every data-dependent value stays on device,
-so decode runs under FULL_DECODE_ONLY cudagraph replay without host
-synchronization.
+Absent routing slots clamp to the domain's zero expert (``zero_expert_num=1``)
+with zero weight: the operators drop them instead of counting them into any
+expert group, so the fixed-capacity packets stay graph-replayable without
+host synchronization.
 """
 
 from dataclasses import dataclass
@@ -42,161 +52,95 @@ from vllm.triton_utils import tl, triton
 WARMUP_TIMEOUT = timedelta(seconds=60)
 
 # 950PR physical domain size: four ranks share one UB domain. The EP world
-# must be a multiple of this (the deployment invariant); the exchange itself
-# treats the EP group as a flat rank list.
+# must be a multiple of this (the deployment invariant).
 DOMAIN_SIZE = 4
 
 
 @triton.jit
 def pack_domains(
     Q,
-    Scale,
     IDs,
     Weights,
     Active,
     Send,
     JoinedQ,
-    JoinedScale,
     JoinedID,
     JoinedWeight,
     M: tl.constexpr,
     W: tl.constexpr,
-    S: tl.constexpr,
     K: tl.constexpr,
     STRIDE: tl.constexpr,
     E: tl.constexpr,
-    EP: tl.constexpr,
-    RANK: tl.constexpr,
+    LOCAL: tl.constexpr,
     BW: tl.constexpr,
-    BS: tl.constexpr,
     BK: tl.constexpr,
     TAIL: tl.constexpr,
 ):
     row = tl.program_id(0)
     dest = tl.program_id(1)
     col = tl.arange(0, BW)
-    sc = tl.arange(0, BS)
     slot = tl.arange(0, BK)
     active = tl.load(Active + row).to(tl.int1)
     ids = tl.load(IDs + row * K + slot, slot < K, other=-1)
     owned = active & (slot < K) & (ids >= dest * E) & (ids < (dest + 1) * E)
-    # Absent slots clamp to a valid expert id with zero weight: consumers
-    # treat a zero routing weight as an absent slot.
-    local_ids = tl.where(owned, ids - dest * E, 0)
+    # Absent slots clamp to the destination domain's zero expert with zero
+    # weight: the MC2 operators drop them instead of counting them into any
+    # expert group.
+    local_ids = tl.where(owned, ids - dest * E, E)
     weights = tl.load(Weights + row * K + slot, owned, other=0.0)
     has_route = tl.sum(owned.to(tl.int32), 0) > 0
     q = tl.load(Q + row * W + col, (col < W) & has_route, other=0)
-    scale = tl.load(Scale + row * S + sc, (sc < S) & has_route, other=0)
-    if dest == RANK:
-        # Own slots land directly in the canonical block at this rank's
-        # source chunk; every other destination travels as a packet.
-        index = RANK * M + row
+    if dest == LOCAL:
+        # Own-domain slots land directly in the canonical block at this
+        # domain's source chunk; every other destination travels as a packet.
+        index = LOCAL * M + row
         tl.store(JoinedQ + index * W + col, q, col < W)
-        tl.store(JoinedScale + index * S + sc, scale, sc < S)
         tl.store(JoinedID + index * K + slot, local_ids, slot < K)
-        tl.store(JoinedWeight + index * K + slot, weights.to(tl.float32, bitcast=True), slot < K)
+        tl.store(JoinedWeight + index * K + slot, weights, slot < K)
     else:
-        peer = dest - (dest > RANK).to(tl.int32)
+        peer = dest - (dest > LOCAL).to(tl.int32)
         packet = Send + (peer * M + row) * STRIDE
         tl.store(packet + col, q, col < W)
-        tl.store(packet + W + sc, scale, sc < S)
-        tl.store(packet + W + S + slot, local_ids, slot < K)
-        tl.store(packet + W + S + K + slot, weights.to(tl.int32, bitcast=True), slot < K)
-        if STRIDE != W + S + 2 * K:
+        tl.store(packet + W + slot, local_ids, slot < K)
+        tl.store(packet + W + K + slot, weights.to(tl.int32, bitcast=True), slot < K)
+        if STRIDE != W + 2 * K:
             pad = tl.arange(0, TAIL)
-            tl.store(packet + W + S + 2 * K + pad, 0, pad < STRIDE - W - S - 2 * K)
+            tl.store(packet + W + 2 * K + pad, 0, pad < STRIDE - W - 2 * K)
 
 
 @triton.jit
 def unpack_domains(
     Recv,
     JoinedQ,
-    JoinedScale,
     JoinedID,
     JoinedWeight,
     M: tl.constexpr,
     W: tl.constexpr,
-    S: tl.constexpr,
     K: tl.constexpr,
     STRIDE: tl.constexpr,
     LOCAL: tl.constexpr,
-    SEG: tl.constexpr,
-    SRC_STRIDE: tl.constexpr,
-    BASE: tl.constexpr,
     BW: tl.constexpr,
-    BS: tl.constexpr,
     BK: tl.constexpr,
 ):
     """De-interleave packet rows into the canonical joined block.
 
-    Segment ``peer`` holds ``SEG`` packet rows from the EP rank
-    ``peer + (peer >= LOCAL)``; packet row ``i`` of a segment lands at the
-    source's canonical chunk, ``source * SRC_STRIDE + BASE + i``.
+    Segment ``peer`` holds ``M`` packet rows from the source domain
+    ``peer + (peer >= LOCAL)``; packet row ``i`` of a segment lands at that
+    source's canonical chunk, ``source * M + i``.
     """
     row = tl.program_id(0)
     peer = tl.program_id(1)
     source = peer + (peer >= LOCAL).to(tl.int32)
-    packet = Recv + (peer * SEG + row) * STRIDE
-    index = source * SRC_STRIDE + BASE + row
+    packet = Recv + (peer * M + row) * STRIDE
+    index = source * M + row
     col = tl.arange(0, BW)
-    sc = tl.arange(0, BS)
     slot = tl.arange(0, BK)
     q = tl.load(packet + col, col < W, other=0)
-    scale = tl.load(packet + W + sc, sc < S, other=0)
-    ids = tl.load(packet + W + S + slot, slot < K, other=0)
-    weights = tl.load(packet + W + S + K + slot, slot < K, other=0)
+    ids = tl.load(packet + W + slot, slot < K, other=0)
+    weights = tl.load(packet + W + K + slot, slot < K, other=0)
     tl.store(JoinedQ + index * W + col, q, col < W)
-    tl.store(JoinedScale + index * S + sc, scale, sc < S)
     tl.store(JoinedID + index * K + slot, ids, slot < K)
     tl.store(JoinedWeight + index * K + slot, weights.to(tl.float32, bitcast=True), slot < K)
-
-
-@triton.jit
-def count_owned_slots(IDS, WEI, COUNTS, K: tl.constexpr, E: tl.constexpr, BK: tl.constexpr):
-    """Per-expert counts of the received slots: every joined row arrives
-    routed to this rank's experts, so ownership needs no owner test."""
-    row = tl.program_id(0)
-    slot = tl.arange(0, BK)
-    inb = slot < K
-    ids = tl.load(IDS + row * K + slot, inb, other=-1)
-    weights = tl.load(WEI + row * K + slot, inb, other=0.0)
-    # Zero routing weight marks an absent slot (see pack_domains).
-    owned = inb & (weights != 0.0) & (ids >= 0) & (ids < E)
-    tl.atomic_add(COUNTS + ids, 1, mask=owned)
-
-
-@triton.jit
-def fill_owned_slots(IDS, WEI, PREFIX, CURSOR, PROW, PSLOT, K: tl.constexpr, E: tl.constexpr, BK: tl.constexpr):
-    """Place received slots per expert: slot i of expert e lands at prefix[e]+i."""
-    row = tl.program_id(0)
-    slot = tl.arange(0, BK)
-    inb = slot < K
-    ids = tl.load(IDS + row * K + slot, inb, other=-1)
-    weights = tl.load(WEI + row * K + slot, inb, other=0.0)
-    owned = inb & (weights != 0.0) & (ids >= 0) & (ids < E)
-    offset = tl.atomic_add(CURSOR + ids, 1, mask=owned)
-    dest = tl.load(PREFIX + ids, mask=owned, other=0) + offset
-    tl.store(PROW + dest, row.to(tl.int64), mask=owned)
-    tl.store(PSLOT + dest, slot, mask=owned)
-
-
-@triton.jit
-def scatter_partial(
-    Y, PROW, PSLOT, WEI, GROUP_LIST, P, W: tl.constexpr, K: tl.constexpr, VALID_IDX: tl.constexpr, BLK: tl.constexpr
-):
-    """P[joined_row] += y[i] * routing_weight for every valid GMM output row."""
-    i = tl.program_id(0)
-    valid = tl.load(GROUP_LIST + VALID_IDX)
-    if i < valid:
-        row = tl.load(PROW + i)
-        slot = tl.load(PSLOT + i)
-        weight = tl.load(WEI + row * K + slot)
-        col = tl.arange(0, BLK)
-        for offset in range(0, W, BLK):
-            index = offset + col
-            mask = index < W
-            value = tl.load(Y + i * W + index, mask, other=0.0)
-            tl.atomic_add(P + row * W + index, value.to(tl.float32) * weight, mask=mask)
 
 
 def _create_and_warm_group(ranks, warm, label):
@@ -214,8 +158,9 @@ def _create_and_warm_group(ranks, warm, label):
     barrier — so all ranks destroy and rebuild the group in lockstep and
     stay eligible for the retry. This is only sound for groups whose init
     fails symmetrically (all members see the same failure): 2-rank groups
-    fail asymmetrically and poison the worker, which is why the exchange
-    uses one EP-world-wide group instead of per-pair groups.
+    fail asymmetrically, but every EP world that reaches this helper is
+    built from whole domains and DP-proven 2-rank groups (lane groups at
+    EP8) already work on this stack.
     """
     for attempt in range(5):
         logger.info("HCCL %s: attempt %d group created", label, attempt + 1)
@@ -249,9 +194,21 @@ def _create_and_warm_group(ranks, warm, label):
 
 @dataclass(frozen=True)
 class DomainGroups:
+    """Island (UB domain) and lane (same-lane cross-domain) communicators.
+
+    ``island`` carries the fused MC2 dispatch/combine inside one UB domain;
+    ``link`` carries the cross-domain packet exchange and the final
+    reduce-scatter. ``team`` is the island's HCCL comm name consumed by the
+    ``group_ep``/``group_tp`` MC2 options.
+    """
+
     ep_size: int
-    rank: int
-    group: dist.ProcessGroup
+    domains: int
+    domain: int
+    lane: int
+    island: dist.ProcessGroup
+    link: dist.ProcessGroup
+    team: str
 
     @classmethod
     def create(cls):
@@ -266,169 +223,151 @@ class DomainGroups:
                 f"Domain EP requires an EP world that is a multiple of {DOMAIN_SIZE} "
                 f"contiguous physical ranks on one host, got {ep_size}"
             )
+        contiguous = all(ep_ranks[start + offset + 1] - ep_ranks[start + offset] == 1 for start in range(0, ep_size, DOMAIN_SIZE) for offset in range(DOMAIN_SIZE - 1))
+        if not contiguous:
+            raise RuntimeError(
+                f"Domain EP requires {DOMAIN_SIZE}-contiguous physical rank quartets, got ranks {ep_ranks}"
+            )
+        domains = ep_size // DOMAIN_SIZE
         rank = ep_ranks.index(dist.get_rank())
+        domain, lane = divmod(rank, DOMAIN_SIZE)
         if ep_size == DOMAIN_SIZE:
-            # Single-domain EP: the framework EP group is the exchange group.
-            return cls(ep_size, rank, ep.device_group)
-        # One dedicated group over all EP ranks carries both the dispatch
-        # all-to-all and the combine reduce-scatter. An EP-world-wide comm
-        # init fails symmetrically on this stack, so the lockstep retry in
-        # _create_and_warm_group can destroy and rebuild it on failure.
+            # Single-domain EP: the island is the framework EP group itself
+            # and no lane exchange exists. No new communicators are created;
+            # the dispatcher falls back to the flat MC2 path, which runs the
+            # same in-domain exchange over this group.
+            island = ep.device_group
+            team = island._get_backend(torch.device("npu")).get_hccl_comm_name(lane)
+            return cls(ep_size, domains, domain, lane, island, None, team)
         warm = torch.zeros(1, dtype=torch.float32, device=torch.device("npu"))
-        group = _create_and_warm_group(ep_ranks, warm, "ep-a2a")
-        return cls(ep_size, rank, group)
+        # Every rank creates all groups in the same order, even when outside
+        # the group: dist.new_group is a world-wide collective.
+        island = None
+        for index in range(domains):
+            group = _create_and_warm_group(ep_ranks[index * DOMAIN_SIZE : (index + 1) * DOMAIN_SIZE], warm, f"ep-island-{index}")
+            if index == domain:
+                island = group
+        link = None
+        for index in range(DOMAIN_SIZE):
+            group = _create_and_warm_group(ep_ranks[index::DOMAIN_SIZE], warm, f"ep-lane-{index}")
+            if index == lane:
+                link = group
+        # The MC2 operators take the island communicator by HCCL comm name;
+        # the name is keyed by the rank's position inside that group.
+        team = island._get_backend(torch.device("npu")).get_hccl_comm_name(lane)
+        return cls(ep_size, domains, domain, lane, island, link, team)
+
+    def mc2_options(self, experts, global_bs):
+        """MC2 operator options for the island (in-domain) exchange.
+
+        ``experts`` is the domain's expert count; each island member owns a
+        further ``experts // DOMAIN_SIZE`` of them. ``global_bs`` is the real
+        island-wide token capacity (``DOMAIN_SIZE`` members × the per-member
+        joined rows): the island-scoped operators deadlock in device-side
+        spin under the ``global_bs=0`` uniform mode on this stack, so the
+        exchange always runs in the non-uniform capacity mode.
+        """
+        return dict(
+            group_ep=self.team,
+            group_tp=self.team,
+            ep_world_size=DOMAIN_SIZE,
+            ep_rank_id=self.lane,
+            tp_world_size=1,
+            tp_rank_id=0,
+            expert_shard_type=0,
+            shared_expert_rank_num=0,
+            global_bs=global_bs,
+            moe_expert_num=experts,
+            comm_alg="",
+        )
 
 
 class DomainTransport:
-    """One-shot exchange of fixed-capacity FP4 token packets.
+    """Fixed-capacity BF16 token packets per destination UB domain.
 
-    Packets hold ``width`` FP4 elements per token (``width/4`` int32 words)
-    plus ``width/128`` E8M0 scale bytes (``width/128/4`` words) and the
+    A packet holds ``width`` BF16 elements (``width/2`` int32 words) plus the
     routing slot words; the wire capacity stays fixed so graph replay works
-    for arbitrary router output without host synchronization.
+    for arbitrary router output without host synchronization. The exchange
+    returns the joined block (every token routed to this domain, laid out by
+    source domain) whose rows feed the in-domain MC2 dispatch directly.
     """
 
     def __init__(self, groups, rows, width, topk, experts, device):
-        ep_size = groups.ep_size
-        if not (experts % ep_size == 0 and rows > 0 and width % 128 == 0 and 0 < topk <= 16):
+        if groups.domains < 2:
+            raise ValueError("The domain transport requires at least two UB domains")
+        if not (experts % groups.ep_size == 0 and rows > 0 and width % 128 == 0 and 0 < topk <= 16):
             raise ValueError("Expected positive rows, EP-divisible experts, MX-aligned width and top-k <= 16")
         self.groups = groups
         self.rows = rows
         self.width = width
         self.topk = topk
-        self.ep_size = ep_size
-        self.rank_experts = experts // ep_size
-        # FP4 packs two elements per byte (width/2 bytes = width/8 int32
-        # words per token row); scales cover ``width/32`` E8M0 bytes per
-        # token (``maybe_normalize_mxfp_scale_layout`` reshapes the joined
-        # scale into the (rows, width/64, 2) GMM1 contract).
-        self.q_words = width // 8
-        self.scale_words = width // 128
-        packet_words = self.q_words + self.scale_words + 2 * topk
+        self.experts = experts
+        # The MC2 operators run over the island: their expert space holds the
+        # domain's experts plus the one zero expert that absorbs absent slots.
+        self.domain_experts = experts // groups.domains
+        # BF16 packs two elements per int32 word.
+        self.q_words = width // 2
+        packet_words = self.q_words + 2 * topk
         self.stride = triton.cdiv(packet_words, 8) * 8
-        self.joined_rows = ep_size * rows
-        # Zero-size self segments: the flat send/recv buffers hold only the
-        # ep_size - 1 peer packet blocks.
-        self.splits = [0 if r == groups.rank else rows for r in range(ep_size)]
-        self.send = torch.empty(((ep_size - 1) * rows, self.stride), device=device, dtype=torch.int32)
+        self.joined_rows = groups.domains * rows
+        # Zero-size own segment: the flat send/recv buffers hold only the
+        # packet blocks of the other domains.
+        self.splits = [0 if d == groups.domain else rows for d in range(groups.domains)]
+        self.send = torch.empty(((groups.domains - 1) * rows, self.stride), device=device, dtype=torch.int32)
         self.recv = torch.empty_like(self.send)
-        self.joined_q = torch.empty((self.joined_rows, width // 2), device=device, dtype=torch.uint8)
-        self.joined_scale = torch.empty((self.joined_rows, self.scale_words), device=device, dtype=torch.int32)
+        self.joined = torch.empty((self.joined_rows, width), device=device, dtype=torch.bfloat16)
         self.ids = torch.empty((self.joined_rows, topk), device=device, dtype=torch.int32)
         self.weights = torch.empty_like(self.ids, dtype=torch.float32)
         self.all_active = torch.ones((rows,), device=device, dtype=torch.bool)
-        # Local expert routing: after the exchange every received slot is
-        # owned by this rank's experts, so the permuted row space is a
-        # device-side sort with fixed shapes and no further traffic.
-        self.perm_rows = self.joined_rows * topk
-        self.perm_row = torch.zeros((self.perm_rows,), device=device, dtype=torch.int64)
-        self.perm_slot = torch.zeros((self.perm_rows,), device=device, dtype=torch.int32)
-        self.counts = torch.zeros((self.rank_experts,), device=device, dtype=torch.int32)
-        self.cursor = torch.zeros_like(self.counts)
-        # Kernel constexprs: joined ids are rank-local expert ids bounded by
-        # the per-rank expert count.
-        self.owned_args = (self.topk, self.rank_experts, self.topk)
+        self.output = torch.empty((rows, width), device=device, dtype=torch.bfloat16)
 
-    def prepare(self, hidden_fp4, scale, ids, weights, active=None):
+    def prepare(self, x, ids, weights, active=None):
+        """Pack, exchange over the lane group and join per source domain.
+
+        Returns ``(joined, ids, weights)``: the BF16 rows routed to this
+        domain with domain-local expert ids (the zero expert absorbs absent
+        slots) and the routing weights, ready for the in-domain MC2
+        dispatch.
+        """
         if active is None:
             active = self.all_active
         q_words = self.q_words
-        scale_words = self.scale_words
         topk = self.topk
-        common = (self.rows, q_words, scale_words, topk, self.stride)
-        blocks = tuple(triton.next_power_of_2(max(1, size)) for size in (q_words, scale_words, topk))
-        tail = triton.next_power_of_2(max(1, self.stride - q_words - scale_words - 2 * topk))
-        joined = (self.joined_q.view(torch.int32), self.joined_scale, self.ids, self.weights)
-        ep_size = self.ep_size
-        # Pack per-destination packets: FP4 rows plus E8M0 scales, own slots
-        # straight into the canonical block.
-        pack_domains[(self.rows, ep_size)](
-            hidden_fp4.contiguous().view(torch.int32),
-            scale.contiguous().view(torch.int32),
+        common = (self.rows, q_words, topk, self.stride)
+        blocks = tuple(triton.next_power_of_2(max(1, size)) for size in (q_words, topk))
+        tail = triton.next_power_of_2(max(1, self.stride - q_words - 2 * topk))
+        joined = (self.joined.view(torch.int32), self.ids, self.weights)
+        domains = self.groups.domains
+        pack_domains[(self.rows, domains)](
+            x.contiguous().view(torch.int32),
             ids.int().contiguous(),
             weights.float().contiguous(),
             active,
             self.send,
             *joined,
             *common,
-            self.rank_experts,
-            ep_size,
-            self.groups.rank,
+            self.domain_experts,
+            self.groups.domain,
             *blocks,
             tail,
         )
-        # One all-to-all lands every packet on its owner rank.
-        dist.all_to_all_single(self.recv, self.send, self.splits, self.splits, group=self.groups.group)
-        unpack_domains[(self.rows, ep_size - 1)](
+        # One all-to-all on the lane group lands every packet on its domain.
+        dist.all_to_all_single(self.recv, self.send, self.splits, self.splits, group=self.groups.link)
+        unpack_domains[(self.rows, domains - 1)](
             self.recv,
             *joined,
             *common,
-            self.groups.rank,
-            self.rows,
-            self.rows,
-            0,
+            self.groups.domain,
             *blocks,
         )
-        return self.joined_q, self.joined_scale, self.ids, self.weights
+        return self.joined, self.ids, self.weights
 
-    def route_local(self, ids, weights):
-        """Sort the received slots per expert, all on device.
+    def finish(self, partial):
+        """Sum the domain members' contributions over the lane group.
 
-        Every joined row arrives routed to this rank's experts, so this is a
-        plain device-side sort with fixed shapes. Returns (perm_row,
-        perm_slot, group_list) with the group list as the cumsum layout the
-        grouped matmuls consume.
+        Each member's combine output covers this domain's joined rows,
+        weighted by its own slots; the reduce-scatter returns each rank the
+        chunk at its domain's position — exactly its own token rows.
         """
-        self.counts.zero_()
-        self.cursor.zero_()
-        count_owned_slots[(self.joined_rows,)](
-            ids,
-            weights,
-            self.counts,
-            *self.owned_args,
-        )
-        cumsum = torch.cumsum(self.counts, dim=0)
-        prefix = cumsum - self.counts
-        fill_owned_slots[(self.joined_rows,)](
-            ids,
-            weights,
-            prefix,
-            self.cursor,
-            self.perm_row,
-            self.perm_slot,
-            *self.owned_args,
-        )
-        # Grouped-matmul ops take the group list in int64.
-        return self.perm_row, self.perm_slot, cumsum.to(torch.int64)
-
-    def gather_tokens(self, joined_q, perm_row):
-        # Stale entries beyond the valid prefix keep last step's in-range row
-        # indices: garbage rows are never computed (outside the group list)
-        # and never scattered back (guarded by the valid count).
-        return joined_q.index_select(0, perm_row)
-
-    def combine(self, y, perm_row, perm_slot, group_list):
-        """Weight, scatter and reduce-scatter the GMM2 output to owners.
-
-        Each rank's partial covers only its owned slots, scattered onto the
-        canonical source-rank-major rows. The single reduce-scatter over the
-        EP group sums every rank's contribution to a token and returns each
-        rank exactly its own source chunk.
-        """
-        partial = torch.zeros((self.joined_rows, self.width), device=y.device, dtype=torch.float32)
-        scatter_partial[(y.shape[0],)](
-            y,
-            perm_row,
-            perm_slot,
-            self.weights,
-            group_list,
-            partial,
-            self.width,
-            self.topk,
-            self.rank_experts - 1,
-            1024,
-        )
-        summed = partial.to(torch.bfloat16)
-        output = torch.empty((self.rows, self.width), device=y.device, dtype=torch.bfloat16)
-        dist.reduce_scatter_tensor(output, summed, group=self.groups.group)
-        return output
+        dist.reduce_scatter_tensor(self.output, partial, group=self.groups.link)
+        return self.output
