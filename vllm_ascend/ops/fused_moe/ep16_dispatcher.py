@@ -28,6 +28,8 @@ decode runs under FULL_DECODE_ONLY cudagraph replay.
 from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch_npu
@@ -214,8 +216,17 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
                 md.transport.domain_experts, DOMAIN_SIZE * md.transport.joined_rows
             )
         )
-        # The down projection already produces BF16: no lossy communication
-        # requantization, and the lane reduce-scatter runs on BF16.
-        options.update(zero_expert_num=1, comm_quant_mode=0, x_active_mask=None)
+        # The down projection already produces BF16. The island combine rides
+        # the MX FP4 communication quantizer when GLM53_EP16_COMBINE_MX_COMM=1
+        # (probe: -12.3% on the combine+RS segment at rows=96, mean relative
+        # deviation ~2.8% per layer); otherwise it stays lossless BF16.
+        combine_comm_quant_mode = (
+            4 if os.environ.get("GLM53_EP16_COMBINE_MX_COMM", "0") == "1" else 0
+        )
+        options.update(
+            zero_expert_num=1,
+            comm_quant_mode=combine_comm_quant_mode,
+            x_active_mask=None,
+        )
         partial = torch_npu.npu_moe_distribute_combine_v2(**options)
         return md.transport.finish(partial)
