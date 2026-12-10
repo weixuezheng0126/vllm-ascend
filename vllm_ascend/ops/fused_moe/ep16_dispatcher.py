@@ -1,31 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM-5.3 在 950PR 上的分域 MC2 分发（EP8 / EP16）。
+"""Opt-in dispatcher for 950PR UB-domain grouped EP (GLM-5.3, EP8/EP16/EP32).
 
-Dispatch rides the two-hop exchange in ep16_domain_transport.py: the lane
-exchange carries each token to its destination domain, the island relay
-rebroadcasts every lane's block so each rank holds all joined rows, and each
-rank keeps only its own expert slots via a device-side sort (no further
-traffic). The gathered rows are handed to GMM1 in packed FP4 with E8M0
-scales, mirroring the flat MC2 dispatch contract (quant_mode=4).
+Works for any EP size that spans at least two four-rank UB domains: EP8
+(two domains), EP16 (four), EP32 (eight), etc. A single-domain EP world is
+served by the flat MC2 dispatcher, which is the same in-domain exchange
+without the cross-domain hop.
 
-Combine: the GMM2 output is multiplied by the routing weights, scattered back
-onto the canonical token rows, and merged with two reduce-scatters — the
-island one returns each rank its own lane block and the lane one across
-domains returns its own token rows (the canonical layout is lane-major, so
-both chunks are contiguous).
+Dispatch rides the lane exchange in ep16_domain_transport.py: each rank
+packs fixed-capacity BF16 packets per destination UB domain and one
+all-to-all on the lane group lands every packet on its domain. The joined
+rows — every token routed to this domain — then feed the fused MC2
+``npu_moe_distribute_dispatch_v2`` over the four-rank island communicator,
+which performs the intra-domain exchange, permutation, expert counting and
+BF16→FP4 quantization in one op, mirroring the flat MC2 dispatch contract
+(``quant_mode=4``) the grouped matmuls already consume.
 
-Every shape is static and data-dependent values stay on device, so decode
-runs under FULL_DECODE_ONLY cudagraph replay.
+Combine: ``npu_moe_distribute_combine_v2`` over the same island returns each
+member's weighted contribution onto the joined rows, and one reduce-scatter
+on the lane group merges the domain members and returns each rank its own
+token rows.
+
+Every shape is static and every data-dependent value stays on device, so
+decode runs under FULL_DECODE_ONLY cudagraph replay.
 """
 
 from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch_npu
 from vllm.distributed import get_ep_group
+from vllm.logger import logger
 
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEMC2CombineMetadata,
@@ -33,27 +42,48 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoETokenDispatchOutput,
 )
 from vllm_ascend.ops.fused_moe.ep16_domain_transport import (
-    MAX_LOCAL_ROWS,
-    SUPPORTED_EP_SIZES,
+    DOMAIN_SIZE,
     DomainGroups,
     DomainTransport,
 )
-from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.fused_moe.token_dispatcher import (
-    EXPERT_TOKEN_NUMS_TYPE_CUMSUM,
-    TokenDispatcherWithMC2,
-)
-from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 
-MAX_EP16_TOPK = 16
+# Packet buffers are sized for decode batches; larger local batches fall back
+# to the plain MC2 dispatcher (prefill selects a different comm method anyway).
+MAX_DOMAIN_EP_LOCAL_ROWS = 96
+MAX_DOMAIN_EP_TOPK = 16
 
 _DOMAIN_GROUPS: WeakKeyDictionary = WeakKeyDictionary()
 
 
+def check_domain_layout() -> None:
+    """Fail fast on a non-domain-aligned EP group, creating no communicator.
+
+    The EP group is DP chunks of PCP*TP ranks; every DOMAIN_SIZE-sized slice
+    (one UB domain) must itself be physically contiguous. Chunks may be apart
+    when DP > 1. Group creation (with its warm-up all-reduce) must NOT happen
+    here: workers reach model construction at different times, so a
+    constructor-time HCCL comm init races across workers (EI0015 /
+    "error 4 internal error"). During dummy_run every worker enters the same
+    collective, which aligns the group members before the first create.
+    """
+    ep_group = get_ep_group()
+    ranks = list(ep_group.ranks)
+    ep_size = len(ranks)
+    contiguous = all(
+        ranks[start + offset + 1] - ranks[start + offset] == 1
+        for start in range(0, ep_size, DOMAIN_SIZE)
+        for offset in range(DOMAIN_SIZE - 1)
+    )
+    if ep_size % DOMAIN_SIZE or not contiguous:
+        raise RuntimeError(
+            f"Grouped domain EP requires an EP group of {ep_size} ranks made of {DOMAIN_SIZE}-contiguous "
+            f"slices, got ranks {ranks}"
+        )
+
+
 def get_domain_groups() -> DomainGroups:
-    ep_size = dist.get_world_size()
-    if ep_size not in SUPPORTED_EP_SIZES or tuple(get_ep_group().ranks) != tuple(range(ep_size)):
-        raise RuntimeError("分域 MC2 要求 EP 组与单机全局通信组一致，且 rank 顺序连续")
+    check_domain_layout()
     world = dist.group.WORLD
     groups = _DOMAIN_GROUPS.get(world)
     if groups is None:
@@ -63,19 +93,41 @@ def get_domain_groups() -> DomainGroups:
 
 
 @dataclass(frozen=True, slots=True)
-class EP16CombineMetadata(MoEMC2CombineMetadata):
+class DomainEPCombineMetadata(MoEMC2CombineMetadata):
     transport: DomainTransport = field(kw_only=True)
-    perm_row: torch.Tensor = field(kw_only=True)
-    perm_slot: torch.Tensor = field(kw_only=True)
-    group_list: torch.Tensor = field(kw_only=True)
 
 
-class EP16TokenDispatcher(TokenDispatcherWithMC2):
-    """Local expert routing after the lane exchange, hand-rolled combine."""
+def prewrite_domain_groups() -> None:
+    """Create and warm the island and lane groups during worker init.
+
+    Called from the cross-engine warm-up block at the end of
+    ``initialize_model_parallel``: every worker is deterministically inside
+    that function, so the group warm-ups inside ``DomainGroups.create()``
+    find all members present. Doing this later on
+    the first transport dispatch cannot work — decode traffic reaches one
+    engine at a time, and model-construction time has no reliable
+    all-member rendezvous either.
+    """
+    check_domain_layout()
+    get_domain_groups()
+
+
+class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
+    """Lane packet exchange plus the fused in-domain MC2 dispatch contract."""
 
     def __init__(self):
         super().__init__()
-        self.domain_groups = get_domain_groups()
+        check_domain_layout()
+        self._domain_groups: DomainGroups | None = None
+
+    @property
+    def domain_groups(self) -> DomainGroups:
+        # Normally a cache hit: prewrite_domain_groups() already created the
+        # groups during worker init. This lazy path only fires when the
+        # prewrite was skipped, so first use pays the creation cost.
+        if self._domain_groups is None:
+            self._domain_groups = get_domain_groups()
+        return self._domain_groups
 
     def token_dispatch(self, token_dispatch_input: MoETokenDispatchInput) -> MoETokenDispatchOutput:
         item = token_dispatch_input
@@ -84,74 +136,97 @@ class EP16TokenDispatcher(TokenDispatcherWithMC2):
         experts = options["moe_expert_num"]
         topk = item.topk_ids.shape[1]
         if (
-            experts % self.domain_groups.ep_size != 0
+            self.domain_groups.ep_size < 2 * DOMAIN_SIZE
+            or experts % self.domain_groups.ep_size != 0
             or item.routing.global_redundant_expert_num
             or options["quant_mode"] != 4
-            or item.quant.quant_type != QuantType.W4A4MXFP
+            or options.get("y_dtype") != torch_npu.float4_e2m1fn_x2
             or self.global_bs != 0
             or x.dtype != torch.bfloat16
-            or not 0 < x.shape[0] <= MAX_LOCAL_ROWS
+            or not 0 < x.shape[0] <= MAX_DOMAIN_EP_LOCAL_ROWS
             or x.shape[1] % 128 != 0
-            or not 0 < topk <= MAX_EP16_TOPK
+            or not 0 < topk <= MAX_DOMAIN_EP_TOPK
         ):
-            if self.domain_groups.ep_size == 8:
-                # EP8 的普通 MC2 依赖本机不具备的跨域链路。非适用批次须在
-                # prepare 之前选 AllGather，不能在这一层只替换分发算子。
-                raise ValueError(
-                    "EP8 分域 MC2 输入不受支持："
-                    f"shape={tuple(x.shape)}, dtype={x.dtype}, topk={topk}, "
-                    f"quant_type={item.quant.quant_type}, quant_mode={options['quant_mode']}, "
-                    f"global_bs={self.global_bs}"
+            if not getattr(self, "_fallback_logged", False):
+                self._fallback_logged = True
+                logger.info(
+                    "DomainEP transport skipped (flat MC2 fallback): experts=%s ep=%s redundant=%s "
+                    "quant_mode=%s y_dtype=%s global_bs=%s dtype=%s rows=%s width=%s topk=%s",
+                    experts, self.domain_groups.ep_size, item.routing.global_redundant_expert_num,
+                    options["quant_mode"], options.get("y_dtype"), self.global_bs, x.dtype, x.shape[0], x.shape[1], topk,
                 )
             return super().token_dispatch(item)
 
         rows, width = x.shape
+        if not getattr(self, "_transport_logged", False):
+            self._transport_logged = True
+            logger.info(
+                "DomainEP transport dispatch active: domains=%d rows=%d width=%d topk=%d",
+                self.domain_groups.domains, rows, width, topk,
+            )
         transport = DomainTransport(self.domain_groups, rows, width, topk, experts, x.device)
-        # Quantize once at the source: the exchange carries FP4 packets with
-        # E8M0 scales, and GMM1 consumes the received rows exactly like the
-        # flat MC2 dispatch contract (quant_mode=4).
-        # EP8 与 AllGather 基线使用同样的舍入；EP16 保留原有默认行为。
-        quant_kwargs = {"round_mode": "round"} if self.domain_groups.ep_size == 8 else {}
-        hidden_fp4, quant_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch_npu.float4_e2m1fn_x2, **quant_kwargs)
-        scale_u8 = quant_scale.reshape(rows, -1).contiguous()
-        if scale_u8.dtype != torch.uint8:
-            scale_u8 = scale_u8.view(torch.uint8)
-        q, joined_scale, ids, weights = transport.prepare(
-            hidden_fp4, scale_u8, item.topk_ids, item.topk_weights, item.routing.mc2_mask
+        # The wire carries uncompressed BF16; the in-domain MC2 dispatch
+        # performs the BF16→FP4 quantization exactly like the flat MC2 path.
+        joined, ids, weights = transport.prepare(x, item.topk_ids, item.topk_weights, item.routing.mc2_mask)
+        # Island capacity mode: the island-wide token capacity is the joined
+        # block replicated across the four members (global_bs=0 deadlocks the
+        # island-scoped operators on this stack).
+        options.update(
+            self.domain_groups.mc2_options(transport.domain_experts, DOMAIN_SIZE * transport.joined_rows)
         )
-        perm_row, perm_slot, group_list = transport.route_local(ids, weights)
-        hidden = transport.gather_tokens(q, perm_row)
-        # The GMM row space is the permuted one: gather the per-token E8M0
-        # scales along the same permutation.
-        scale_rows = transport.joined_scale.index_select(0, perm_row)
-        dynamic_scale = maybe_normalize_mxfp_scale_layout(scale_rows.view(torch.uint8).view(quant_scale.dtype))
+        options.update(x=joined, expert_ids=ids, scales=None, x_active_mask=None, zero_expert_num=1)
+        output = torch_npu.npu_moe_distribute_dispatch_v2(**options)
+        (
+            hidden,
+            dynamic_scale,
+            assist_info_for_combine,
+            expert_token_nums,
+            ep_recv_counts,
+            tp_recv_counts,
+            expand_scales,
+        ) = output[0:7]
         return MoETokenDispatchOutput(
             hidden_states=hidden,
             dynamic_scale=dynamic_scale,
-            group_list=group_list,
-            group_list_type=EXPERT_TOKEN_NUMS_TYPE_CUMSUM,
-            combine_metadata=EP16CombineMetadata(
+            group_list=expert_token_nums,
+            group_list_type=options["expert_token_nums_type"],
+            combine_metadata=DomainEPCombineMetadata(
                 topk_ids=ids,
                 topk_weights=weights,
                 expert_map=item.routing.expert_map,
-                ep_recv_counts=None,
-                tp_recv_counts=None,
-                assist_info_for_combine=None,
-                expand_scales=None,
+                ep_recv_counts=ep_recv_counts,
+                tp_recv_counts=tp_recv_counts,
+                assist_info_for_combine=assist_info_for_combine,
+                expand_scales=expand_scales,
                 quant=item.quant,
                 mc2_mask=None,
                 transport=transport,
-                perm_row=perm_row,
-                perm_slot=perm_slot,
-                group_list=group_list,
             ),
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        if not isinstance(combine_metadata, EP16CombineMetadata):
+        if not isinstance(combine_metadata, DomainEPCombineMetadata):
             return super().token_combine(hidden_states, combine_metadata, bias)
         if bias is not None:
-            raise ValueError("分域 MC2 要求专家矩阵乘输出没有 bias")
+            raise ValueError("Grouped domain EP requires unbiased expert outputs")
         md = combine_metadata
-        partial = md.transport.island_combine(hidden_states, md.perm_row, md.perm_slot, md.group_list)
+        options = self.get_combine_mc_kwargs(hidden_states, md)
+        options.update(
+            self.domain_groups.mc2_options(
+                md.transport.domain_experts, DOMAIN_SIZE * md.transport.joined_rows
+            )
+        )
+        # The down projection already produces BF16. The island combine rides
+        # the MX FP4 communication quantizer when GLM53_EP16_COMBINE_MX_COMM=1
+        # (probe: -12.3% on the combine+RS segment at rows=96, mean relative
+        # deviation ~2.8% per layer); otherwise it stays lossless BF16.
+        combine_comm_quant_mode = (
+            4 if os.environ.get("GLM53_EP16_COMBINE_MX_COMM", "0") == "1" else 0
+        )
+        options.update(
+            zero_expert_num=1,
+            comm_quant_mode=combine_comm_quant_mode,
+            x_active_mask=None,
+        )
+        partial = torch_npu.npu_moe_distribute_combine_v2(**options)
         return md.transport.finish(partial)

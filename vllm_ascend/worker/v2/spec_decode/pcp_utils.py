@@ -120,6 +120,28 @@ def disable_target_pcp_for_replicated_draft(
         model_state.pcp_manager = target_pcp_manager
 
 
+def _replicated_draft_additional_config(vllm_config: VllmConfig) -> dict[str, Any] | None:
+    """Return a transport-disabled copy for the replicated PCP=1 draft config.
+
+    The reconstructed replica has PCP=1, so its PCP*TP chunk no longer spans
+    whole 4-rank UB domains and the grouped domain transport eligibility would
+    reject it even though the replica keeps the process-level EP group. The
+    draft MoE falls back to ALLGATHER / capacity selection exactly like a
+    target without the transport flag, so dropping the flag here restores the
+    pre-transport draft behavior instead of inventing a new path.
+    """
+    additional_config = vllm_config.additional_config
+    if not isinstance(additional_config, dict):
+        return None
+    if not additional_config.get("enable_glm53_ep16_transport"):
+        return None
+    draft_additional_config = additional_config.copy()
+    draft_additional_config["enable_glm53_ep16_transport"] = False
+    return draft_additional_config
+
+
+
+
 @draft_config_context()
 def prepare_replicated_pcp_config(
     vllm_config: VllmConfig,
@@ -160,6 +182,10 @@ def prepare_replicated_pcp_config(
         # Temporarily disable DCP during reconstruction to avoid validating the
         # target model with PCP=1; restoring DCP below does not rerun DCP checks
         # or recompute DCP-dependent settings.
+        draft_additional_config = _replicated_draft_additional_config(vllm_config)
+        replace_kwargs: dict[str, Any] = {}
+        if draft_additional_config is not None:
+            replace_kwargs["additional_config"] = draft_additional_config
         vllm_config = replace(
             vllm_config,
             parallel_config=replace(
@@ -170,6 +196,7 @@ def prepare_replicated_pcp_config(
                 eplb_config=eplb_config,
             ),
             engram_config=engram_config,
+            **replace_kwargs,
         )
         vllm_config.parallel_config.decode_context_parallel_size = target_parallel_config.decode_context_parallel_size
     return vllm_config, replicated_pcp

@@ -1,0 +1,11 @@
+# Release note fragment for the GLM-5.3 grouped EP16 transport.
+pr: 21600
+entries:
+  - category: performance
+    text: >-
+      Added `enable_glm53_ep16_transport` for single-node 950PR GLM-5.3 EP16
+      serving: tokens routed to experts owned by one of the four 4-card UB
+      domains are exchanged over same-lane PCIe links while each domain runs
+      native MC2 dispatch/combine. Setting `additional_config.enable_fused_mc2`
+      to 2 with this flag enabled selects the grouped EP16 transport instead of
+      MegaMoe.
