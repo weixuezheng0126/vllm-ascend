@@ -23,12 +23,15 @@ token rows.
 
 Every shape is static and every data-dependent value stays on device, so
 decode runs under FULL_DECODE_ONLY cudagraph replay.
+
+The opt-in DP2×TP4 EP8 path quantizes at the source, exchanges FP4/E8M0
+packets, and uses quant_mode=0 for in-domain MC2 dispatch. Its combine and
+return lane retain BF16.
 """
 
+import os
 from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
-
-import os
 
 import torch
 import torch.distributed as dist
@@ -36,11 +39,13 @@ import torch_npu
 from vllm.distributed import get_ep_group
 from vllm.logger import logger
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEMC2CombineMetadata,
     MoETokenDispatchInput,
     MoETokenDispatchOutput,
 )
+from vllm_ascend.ops.fused_moe.ep8_prequant_transport import DOMAINS, EP_SIZE, EP8DomainTransport
 from vllm_ascend.ops.fused_moe.ep16_domain_transport import (
     DOMAIN_SIZE,
     DomainGroups,
@@ -52,6 +57,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 # to the plain MC2 dispatcher (prefill selects a different comm method anyway).
 MAX_DOMAIN_EP_LOCAL_ROWS = 96
 MAX_DOMAIN_EP_TOPK = 16
+PREQUANTIZED_GLM53_SHAPE = (6144, 8, 256)
 
 _DOMAIN_GROUPS: WeakKeyDictionary = WeakKeyDictionary()
 
@@ -97,6 +103,11 @@ class DomainEPCombineMetadata(MoEMC2CombineMetadata):
     transport: DomainTransport = field(kw_only=True)
 
 
+@dataclass(frozen=True, slots=True)
+class PrequantizedDomainEPCombineMetadata(MoEMC2CombineMetadata):
+    transport: EP8DomainTransport = field(kw_only=True)
+
+
 def prewrite_domain_groups() -> None:
     """Create and warm the island and lane groups during worker init.
 
@@ -119,6 +130,7 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
         super().__init__()
         check_domain_layout()
         self._domain_groups: DomainGroups | None = None
+        self._prequantized_ep8 = get_ascend_config().enable_glm53_ep8_prequantized_dispatch
 
     @property
     def domain_groups(self) -> DomainGroups:
@@ -152,17 +164,39 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
                 logger.info(
                     "DomainEP transport skipped (flat MC2 fallback): experts=%s ep=%s redundant=%s "
                     "quant_mode=%s y_dtype=%s global_bs=%s dtype=%s rows=%s width=%s topk=%s",
-                    experts, self.domain_groups.ep_size, item.routing.global_redundant_expert_num,
-                    options["quant_mode"], options.get("y_dtype"), self.global_bs, x.dtype, x.shape[0], x.shape[1], topk,
+                    experts,
+                    self.domain_groups.ep_size,
+                    item.routing.global_redundant_expert_num,
+                    options["quant_mode"],
+                    options.get("y_dtype"),
+                    self.global_bs,
+                    x.dtype,
+                    x.shape[0],
+                    x.shape[1],
+                    topk,
                 )
             return super().token_dispatch(item)
 
         rows, width = x.shape
+        if (
+            self._prequantized_ep8
+            and self.domain_groups.ep_size == EP_SIZE
+            and self.domain_groups.domains == DOMAINS
+            and (width, topk, experts) == PREQUANTIZED_GLM53_SHAPE
+            and options["expert_token_nums_type"] == 0
+        ):
+            if not getattr(self, "_prequantized_logged", False):
+                self._prequantized_logged = True
+                logger.info("DomainEP prequantized FP4 dispatch active: rows=%d width=%d topk=%d", rows, width, topk)
+            return self._dispatch_prequantized(item, rows, width, topk, experts)
         if not getattr(self, "_transport_logged", False):
             self._transport_logged = True
             logger.info(
                 "DomainEP transport dispatch active: domains=%d rows=%d width=%d topk=%d",
-                self.domain_groups.domains, rows, width, topk,
+                self.domain_groups.domains,
+                rows,
+                width,
+                topk,
             )
         transport = DomainTransport(self.domain_groups, rows, width, topk, experts, x.device)
         # The wire carries uncompressed BF16; the in-domain MC2 dispatch
@@ -171,9 +205,7 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
         # Island capacity mode: the island-wide token capacity is the joined
         # block replicated across the four members (global_bs=0 deadlocks the
         # island-scoped operators on this stack).
-        options.update(
-            self.domain_groups.mc2_options(transport.domain_experts, DOMAIN_SIZE * transport.joined_rows)
-        )
+        options.update(self.domain_groups.mc2_options(transport.domain_experts, DOMAIN_SIZE * transport.joined_rows))
         options.update(x=joined, expert_ids=ids, scales=None, x_active_mask=None, zero_expert_num=1)
         output = torch_npu.npu_moe_distribute_dispatch_v2(**options)
         (
@@ -204,7 +236,69 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
             ),
         )
 
+    def _dispatch_prequantized(self, item, rows, width, topk, experts):
+        groups = self.domain_groups
+        transport = EP8DomainTransport(groups, rows, width, topk, experts, item.hidden_states.device)
+        q, scales, ids, weights = transport.prepare(
+            item.hidden_states, item.topk_ids, item.topk_weights, item.routing.mc2_mask
+        )
+        options = groups.mc2_options(transport.experts, DOMAIN_SIZE * q.shape[0])
+        hidden, scale, assist, counts, ep_counts, tp_counts, expanded = torch_npu.npu_moe_distribute_dispatch_v2(
+            **options,
+            x=q,
+            expert_ids=ids,
+            scales=scales,
+            quant_mode=0,
+            zero_expert_num=1,
+            x_active_mask=None,
+            expert_token_nums_type=0,
+            x_dtype=torch_npu.float4_e2m1fn_x2,
+            y_dtype=torch_npu.float4_e2m1fn_x2,
+            scales_dtype=torch_npu.float8_e8m0fnu,
+        )[:7]
+        return MoETokenDispatchOutput(
+            hidden_states=hidden,
+            dynamic_scale=scale,
+            group_list=counts,
+            group_list_type=0,
+            combine_metadata=PrequantizedDomainEPCombineMetadata(
+                topk_ids=ids,
+                topk_weights=weights,
+                expert_map=item.routing.expert_map,
+                ep_recv_counts=ep_counts,
+                tp_recv_counts=tp_counts,
+                assist_info_for_combine=assist,
+                expand_scales=expanded,
+                quant=item.quant,
+                mc2_mask=None,
+                transport=transport,
+            ),
+        )
+
+    @staticmethod
+    def _combine_prequantized(hidden_states, metadata):
+        transport = metadata.transport
+        options = transport.groups.mc2_options(transport.experts, DOMAIN_SIZE * metadata.topk_ids.shape[0])
+        partial = torch_npu.npu_moe_distribute_combine_v2(
+            **options,
+            expand_x=hidden_states,
+            expert_ids=metadata.topk_ids,
+            expert_scales=metadata.topk_weights,
+            ep_send_counts=metadata.ep_recv_counts,
+            tp_send_counts=metadata.tp_recv_counts,
+            assist_info_for_combine=metadata.assist_info_for_combine,
+            expand_scales=metadata.expand_scales,
+            zero_expert_num=1,
+            x_active_mask=None,
+            comm_quant_mode=0,
+        )
+        return transport.finish(partial)
+
     def token_combine(self, hidden_states, combine_metadata, bias=None):
+        if isinstance(combine_metadata, PrequantizedDomainEPCombineMetadata):
+            if bias is not None:
+                raise ValueError("Grouped domain EP requires unbiased expert outputs")
+            return self._combine_prequantized(hidden_states, combine_metadata)
         if not isinstance(combine_metadata, DomainEPCombineMetadata):
             return super().token_combine(hidden_states, combine_metadata, bias)
         if bias is not None:
@@ -212,17 +306,13 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
         md = combine_metadata
         options = self.get_combine_mc_kwargs(hidden_states, md)
         options.update(
-            self.domain_groups.mc2_options(
-                md.transport.domain_experts, DOMAIN_SIZE * md.transport.joined_rows
-            )
+            self.domain_groups.mc2_options(md.transport.domain_experts, DOMAIN_SIZE * md.transport.joined_rows)
         )
         # The down projection already produces BF16. The island combine rides
         # the MX FP4 communication quantizer when GLM53_EP16_COMBINE_MX_COMM=1
         # (probe: -12.3% on the combine+RS segment at rows=96, mean relative
         # deviation ~2.8% per layer); otherwise it stays lossless BF16.
-        combine_comm_quant_mode = (
-            4 if os.environ.get("GLM53_EP16_COMBINE_MX_COMM", "0") == "1" else 0
-        )
+        combine_comm_quant_mode = 4 if os.environ.get("GLM53_EP16_COMBINE_MX_COMM", "0") == "1" else 0
         options.update(
             zero_expert_num=1,
             comm_quant_mode=combine_comm_quant_mode,
