@@ -44,6 +44,28 @@ _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "A
 _MEGA_MOE_SUPPORTED = None
 
 
+def _glm53_domain_ep8_prequantized_allowed(vllm_config: VllmConfig) -> bool:
+    """Keep prequantized transport on the original single-node DP2×TP4 Decode layout."""
+    parallel = vllm_config.parallel_config
+    transfer = vllm_config.kv_transfer_config
+    assigned = parallel.assigned_physical_gpu_ids
+    return (
+        transfer is not None
+        and transfer.is_kv_consumer
+        and not transfer.is_kv_producer
+        and parallel.tensor_parallel_size == 4
+        and parallel.data_parallel_size == parallel.data_parallel_size_local == 2
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+        and parallel.pipeline_parallel_size == parallel.nnodes_within_dp == 1
+        # vLLM assigns each EngineCore its ordered four-device UB domain
+        # before spawning; the unbound parent has no assignment yet.
+        and (assigned is None or tuple(assigned) in ((0, 1, 2, 3), (4, 5, 6, 7)))
+        and parallel.data_parallel_backend != "ray"
+        and parallel.distributed_executor_backend not in ("ray", "external_launcher")
+        and not parallel.enable_elastic_ep
+    )
+
+
 def is_mega_moe_supported() -> bool:
     """Whether the megamoe op is available at runtime.
 
@@ -721,6 +743,9 @@ class AscendConfig:
     # GLM-5.3 grouped domain EP (any EP size that is a multiple of 4; see
     # ep16_domain_transport.py).
     enable_glm53_ep16_transport: bool = False
+    # Quantize FP4 activations before the EP8 domain exchange on DP2×TP4
+    # Decode. Domain combine and the return lane stay in BF16.
+    enable_glm53_ep8_prequantized_dispatch: bool = False
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -846,6 +871,10 @@ class AscendConfig:
                 "switch for measuring the EPLB performance ceiling and must not be "
                 "used in production."
             )
+        if self.enable_glm53_ep8_prequantized_dispatch and (
+            not self.enable_glm53_ep16_transport or not _glm53_domain_ep8_prequantized_allowed(vc)
+        ):
+            raise ValueError("GLM-5.3 prequantized dispatch requires grouped domain EP and single-node DP2×TP4 Decode.")
         if self.enable_glm53_ep16_transport and vc.model_config is not None:
             parallel = vc.parallel_config
             architecture = getattr(vc.model_config, "architecture", "")
