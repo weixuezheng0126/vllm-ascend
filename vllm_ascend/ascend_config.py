@@ -563,6 +563,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "moe_comm_method": "auto",
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
@@ -698,6 +699,10 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    # Explicit non-MC2 EP communication for topologies without UB Memory links.
+    # "auto" preserves hardware/token-based selection. Overrides also cover
+    # profile/warmup and decode, where small batches otherwise select MC2.
+    moe_comm_method: Literal["auto", "allgather", "alltoall"] = "auto"
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
@@ -889,12 +894,13 @@ class AscendConfig:
                 or parallel.expert_placement_strategy != "linear"
                 or self.enable_fused_mc2
                 or self.get_mc2_comm_alg() == "hierarchy"
+                or self.moe_comm_method != "auto"
                 or vc.lora_config is not None
             ):
                 raise ValueError(
                     "GLM-5.3 grouped domain EP requires GlmMoeDsaForCausalLM on 950PR, "
                     "a PCP*TP chunk size that is a multiple of 4, linear EP, "
-                    "flat MC2 and no LoRA."
+                    "moe_comm_method='auto', flat MC2 and no LoRA."
                 )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
@@ -1098,6 +1104,10 @@ class AscendConfig:
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
+        if self.moe_comm_method != "auto" and self.enable_fused_mc2:
+            raise ValueError("Explicit moe_comm_method requires enable_fused_mc2=0.")
+        if self.moe_comm_method == "allgather" and vc.lora_config is not None:
+            raise ValueError("MoE LoRA requires moe_comm_method='auto' or 'alltoall'.")
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:
