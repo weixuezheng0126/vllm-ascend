@@ -726,6 +726,10 @@ class AscendConfig:
     # GLM-5.3 grouped domain EP (any EP size that is a multiple of 4; see
     # ep16_domain_transport.py).
     enable_glm53_ep16_transport: bool = False
+    # Exact named_modules() paths of main-model W4A4 routed expert containers.
+    # Empty by default. Selected layers retain a second weight layout for an
+    # experimental four-card MegaMoE comparison with no precision guarantee.
+    glm53_domain_megamoe_probe_modules: list[str] = dataclasses.field(default_factory=list)
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -783,6 +787,8 @@ class AscendConfig:
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
+        if self.glm53_domain_megamoe_probe_modules and self.enable_fused_mc2:
+            raise ValueError("Domain MegaMoE probe requires enable_fused_mc2=0.")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
@@ -876,6 +882,7 @@ class AscendConfig:
                     "an EP group size that is a multiple of 4, linear EP, "
                     "moe_comm_method='auto', flat MC2 and no LoRA."
                 )
+        self._validate_domain_megamoe_probe(vc)
         self._check_mooncake_c8_kv_cache_quant(vc)
 
         # enable_shared_expert_dp = val and ep and tp>1
@@ -1156,6 +1163,43 @@ class AscendConfig:
                 "fused mc2 op cannot be used with hierarchy communication. "
                 "Please set additional_config.enable_fused_mc2 to 0."
             )
+
+    def _validate_domain_megamoe_probe(self, vllm_config: VllmConfig) -> None:
+        modules = self.glm53_domain_megamoe_probe_modules
+        if not modules:
+            return
+        if len(set(modules)) != len(modules) or any(not name or name.strip() != name for name in modules):
+            raise ValueError("Domain MegaMoE probe requires unique, non-empty routed expert module paths.")
+        parallel = vllm_config.parallel_config
+        model = vllm_config.model_config
+        if (
+            not self.enable_glm53_ep16_transport
+            or self.enable_fused_mc2
+            or self.megamoe_shared_expert_fusion
+            or model is None
+            or not is_950()
+            or parallel.tensor_parallel_size != 4
+            or parallel.data_parallel_size != 2
+            or parallel.data_parallel_size_local != 2
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.nnodes_within_dp != 1
+        ):
+            raise ValueError(
+                "Domain MegaMoE probe requires single-host 950PR TP4×DP2, grouped EP and no global fusion."
+            )
+        if (
+            parallel.enable_eplb
+            or self.enable_force_eplb
+            or self.mix_placement
+            or self.eplb_config.expert_placement_path is not None
+            or self.expert_offload_config.enabled
+            or model.enable_sleep_mode
+            or vllm_config.weight_transfer_config is not None
+        ):
+            raise ValueError("Domain MegaMoE probe requires static weights: no EPLB, offload, sleep or live updates.")
+        if importlib.util.find_spec("cann_ops_transformer") is None:
+            raise ValueError("Domain MegaMoE probe requires the cann_ops_transformer package.")
 
     def _validate_megamoe_shared_expert_fusion(self, vllm_config: VllmConfig) -> None:
         """Reject ``enable_fused_mc2=3`` on unsupported hardware and latent-MoE models.

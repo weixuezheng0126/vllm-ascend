@@ -271,6 +271,36 @@ class MC2CommImpl(MoECommMethod):
     def pad_and_split_input_ids(self, input_ids):
         return self.prepare_finalize.pad_and_split_input_ids(input_ids)  # type: ignore[attr-defined]
 
+    def fused_experts(self, fused_experts_input, quant_method=None):
+        item = fused_experts_input
+        layer = item.layer
+        probe = getattr(layer, "domain_megamoe_probe", None)
+        if probe is None or _EXTRA_CTX.is_draft_model:
+            return super().fused_experts(item, quant_method)
+        if (
+            item.routing.global_redundant_expert_num
+            or item.routing.apply_router_weight_on_input
+            or item.routing.pertoken_scale is not None
+        ):
+            raise ValueError("Domain MegaMoE probe requires linear routing and unquantized BF16 transport.")
+
+        before_dispatch = maybe_record_event()
+        out = probe.run(
+            item.hidden_states,
+            item.topk_ids,
+            item.topk_weights,
+            item.routing.mc2_mask,
+            layer.domain_megamoe_probe_weights,
+        )
+        return FusedExpertsResult(
+            routed_out=out,
+            before_dispatch_evt=before_dispatch,
+            # No event inside the fused island operator. Shared activation
+            # starts after the routed kernel instead of overlapping its work.
+            shared_activation_overlap_start_evt=maybe_record_event(),
+            expert_tokens=None,  # CANN counts also include synthetic routes.
+        )
+
     def _get_token_dispatcher(self):
         if get_ascend_config().enable_glm53_ep16_transport:
             from vllm_ascend.ops.fused_moe.ep16_dispatcher import DomainEPTokenDispatcher

@@ -1041,6 +1041,15 @@ class NPUWorker(GPUWorker):
 
         with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
+            probe_modules = get_ascend_config().glm53_domain_megamoe_probe_modules
+            if probe_modules:
+                from vllm_ascend.ops.fused_moe.ep16_megamoe_probe import install_domain_megamoe_probe
+
+                allocated_before = torch.npu.memory_allocated(self.device)
+                install_domain_megamoe_probe(self.model_runner.get_model(), probe_modules)
+                # The runner has already measured its ordinary weights.
+                # Include the additional layout in KV cache memory profiling.
+                self.model_runner.model_memory_usage += torch.npu.memory_allocated(self.device) - allocated_before
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner

@@ -111,7 +111,21 @@ def prewrite_domain_groups() -> None:
     engine at a time, and model-construction time has no reliable
     all-member rendezvous either.
     """
+    from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.ops.fused_moe.ep16_megamoe_probe import validate_domain_probe_startup
+
     check_domain_layout()
+    modules = tuple(sorted(get_ascend_config().glm53_domain_megamoe_probe_modules))
+    device = -1
+    if modules:
+        from vllm.platforms import current_platform
+
+        try:
+            device = current_platform.visible_device_id_to_physical_device_id(torch_npu.npu.current_device())
+        except Exception:
+            # Report the failure across EP before entering any new HCCL group.
+            logger.exception("Could not resolve the physical NPU ID for the domain MegaMoE probe")
+    validate_domain_probe_startup(get_ep_group(), modules, device)
     get_domain_groups()
 
 
